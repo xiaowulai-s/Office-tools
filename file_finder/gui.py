@@ -90,6 +90,8 @@ class App:
         self._auto_scan_id = None
         self._ocr_busy = False
         self._clip_worker_busy = False
+        self.prog_data = {}                     # 各阶段 {done,total} + 当前文件
+        self.prog_win = None                    # 进度窗口
 
         root.title(APP_TITLE)
         root.minsize(1000, 640)
@@ -267,8 +269,10 @@ class App:
         stf = ttk.Frame(frm)
         stf.grid(row=4, column=0, columnspan=2, sticky="we", pady=(6, 0))
         self.status_var = tk.StringVar(value="点「管理索引位置」选择要索引的磁盘（默认全选本地磁盘）；OCR/语义模型首次使用自动下载")
-        ttk.Label(stf, textvariable=self.status_var, foreground="#555555",
-                  font=FONT_SMALL).pack(side="left")
+        self.status_lbl = ttk.Label(stf, textvariable=self.status_var,
+                                    foreground="#555555", font=FONT_SMALL, cursor="hand2")
+        self.status_lbl.pack(side="left")
+        self.status_lbl.bind("<Button-1>", lambda e: self._open_progress())
         self.prog = ttk.Progressbar(stf, mode="determinate", length=180)
         self.prog.pack(side="right")
 
@@ -384,10 +388,19 @@ class App:
     def _auto_scan_kick(self):
         self.kick_scan()
 
+    def _open_progress(self):
+        """打开（或置前）索引进度窗口。"""
+        if self.prog_win is None or not self.prog_win.winfo_exists():
+            self.prog_win = ProgressWindow(self)
+        else:
+            self.prog_win.lift()
+
     def kick_scan(self):
         """触发一轮「扫描+提取+OCR+向量」；线程空闲才启动。"""
         if not self.idx_busy:
             self.idx_busy = True          # 先占位，防重复触发
+            if not self.silent:
+                self._open_progress()
             threading.Thread(target=self._index_round, daemon=True).start()
         else:
             self.status_var.set("索引已在运行中…")
@@ -433,11 +446,12 @@ class App:
             if stale:
                 self.q.put(("idx_status", f"清理已移除目录的残留索引 {stale} 条"))
 
-            def phase_prog(b0, b1):
+            def phase_prog(b0, b1, phase):
                 """把子阶段 (done,total,text) 映射到整体 [b0,b1] 进度带。"""
                 def cb(done, total, text):
                     frac = (done / total) if total else 0.0
                     self.q.put(("idx_prog", b0 + (b1 - b0) * min(1.0, frac), text))
+                    self.q.put(("idx_phase", phase, done, total, text))
                 return cb
 
             n_dirs = len(dirs)
@@ -466,7 +480,7 @@ class App:
                     self.idx.set_config("dir_file_counts", counts)
                 r = self.idx.scan_dir(
                     d, total_hint=total_hint,
-                    progress=phase_prog(b0, b1),
+                    progress=phase_prog(b0, b1, "scan"),
                     cancel=lambda: not self._wait_pause(),
                     exclude=own_dir)
                 self.q.put(("idx_scan_done", d, r))
@@ -479,7 +493,7 @@ class App:
                 if not pend:
                     break
                 done = self.idx.extract_pending(
-                    progress=phase_prog(0.35, 1.0),
+                    progress=phase_prog(0.35, 1.0, "extract"),
                     cancel=lambda: not self._wait_pause())
                 if not done:
                     break
@@ -510,6 +524,7 @@ class App:
         if self._ocr_busy or self.idx_stop.is_set():
             return
         self._ocr_busy = True
+        self.prog_data["finished"] = False
         threading.Thread(target=self._ocr_worker, daemon=True).start()
 
     def _ocr_worker(self):
@@ -543,6 +558,8 @@ class App:
                     self.q.put(("ocr_status",
                                 f"图片OCR后台识别 {done}/{max(done, total)}: "
                                 f"{os.path.basename(path)}"))
+                    self.q.put(("idx_phase", "ocr", done, max(done, total),
+                                f"OCR {os.path.basename(path)}"))
         except Exception as e:
             self.q.put(("ocr_status", f"图片OCR 异常: {e}"))
         finally:
@@ -1123,6 +1140,11 @@ class App:
                 elif kind == "clip_status":
                     if not self.idx_busy and ev[1]:
                         self.status_var.set(ev[1])
+                elif kind == "idx_phase":
+                    _, phase, done, total, text = ev
+                    self.prog_data[phase] = {"done": done, "total": total}
+                    if text:
+                        self.prog_data["current"] = text
                 elif kind == "idx_status":
                     self.status_var.set(ev[1])
                 elif kind == "idx_scan_done":
@@ -1133,6 +1155,7 @@ class App:
                             f"{r['changed']} 删除 {r['removed']}")
                 elif kind == "idx_done":
                     st = ev[1]
+                    self.prog_data["finished"] = True
                     self.status_var.set(
                         f"索引就绪：文件 {st['total']} · 已提取 {st['extracted']} · "
                         f"有内容 {st['with_text']} · 待提取 {st['pending']}")
@@ -1268,6 +1291,134 @@ def selftest():
     root.after(4000, lambda: root.after(1, lambda: None))
     root.after(8000, root.destroy)             # 兜底退出
     root.mainloop()
+
+
+
+class ProgressWindow(tk.Toplevel):
+    """索引进度窗口：总进度 + 各阶段百分比 + 速度/剩余时间 + 当前文件 + 统计。"""
+
+    REFRESH_MS = 500
+
+    def __init__(self, app: "App"):
+        super().__init__(app.root)
+        self.app = app
+        self.title("索引进度")
+        self.geometry("560x340")
+        self.transient(app.root)
+        self._last = None            # (累计完成数, 时间) 估速
+        self._overall = 0.0
+
+        frm = ttk.Frame(self, padding=12)
+        frm.pack(fill="both", expand=True)
+
+        ttk.Label(frm, text="总进度").grid(row=0, column=0, sticky="w")
+        self.var_overall = tk.StringVar(value="0%")
+        ttk.Label(frm, textvariable=self.var_overall, font=("Microsoft YaHei UI", 10, "bold")
+                  ).grid(row=0, column=1, sticky="e")
+        self.bar_overall = ttk.Progressbar(frm, maximum=100)
+        self.bar_overall.grid(row=1, column=0, columnspan=2, sticky="we", pady=(2, 8))
+
+        self.phase_vars = {}
+        for r, (key, label) in enumerate(
+                (("scan", "扫描文件"), ("extract", "提取内容"), ("ocr", "图片OCR(后台)")), start=2):
+            v = tk.StringVar(value=f"{label}: —")
+            ttk.Label(frm, textvariable=v, font=FONT_SMALL).grid(
+                row=r, column=0, columnspan=2, sticky="w", pady=1)
+            self.phase_vars[key] = v
+
+        self.var_speed = tk.StringVar(value="速度: —   预计剩余: —")
+        ttk.Label(frm, textvariable=self.var_speed, foreground="#555555").grid(
+            row=5, column=0, columnspan=2, sticky="w", pady=(8, 0))
+
+        self.var_current = tk.StringVar(value="当前: —")
+        ttk.Label(frm, textvariable=self.var_current, foreground="#555555",
+                  font=FONT_SMALL, wraplength=520, justify="left").grid(
+            row=6, column=0, columnspan=2, sticky="w", pady=(4, 0))
+
+        self.var_stats = tk.StringVar(value="")
+        ttk.Label(frm, textvariable=self.var_stats, foreground="#333333",
+                  font=FONT_SMALL, wraplength=520, justify="left").grid(
+            row=7, column=0, columnspan=2, sticky="w", pady=(10, 0))
+
+        btnf = ttk.Frame(frm)
+        btnf.grid(row=8, column=0, columnspan=2, sticky="we", pady=(12, 0))
+        ttk.Button(btnf, text="后台运行（关闭窗口）", command=self.destroy, width=18
+                   ).pack(side="left")
+        self.pause_btn = ttk.Button(btnf, text="暂停索引", command=app.toggle_pause, width=10)
+        self.pause_btn.pack(side="left", padx=(8, 0))
+
+        frm.columnconfigure(0, weight=1)
+
+        self.protocol("WM_DELETE_WINDOW", self.destroy)
+        self.after(self.REFRESH_MS, self.refresh)
+
+    def refresh(self):
+        try:
+            if not self.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        app = self.app
+        pd = app.prog_data
+        scan = pd.get("scan", {"done": 0, "total": 0})
+        ext = pd.get("extract", {"done": 0, "total": 0})
+        ocr = pd.get("ocr", {"done": 0, "total": 0})
+
+        scan_f = scan["done"] / scan["total"] if scan["total"] else 0.0
+        ext_f = ext["done"] / ext["total"] if ext["total"] else 0.0
+        overall = scan_f * 35 + ext_f * 65
+        if ext["total"] == 0 and scan["total"] == 0 and not app.idx_busy:
+            overall = 100.0 if pd.get("finished") else 0.0
+        if not app.idx_busy and pd.get("finished"):
+            overall = 100.0
+        self._overall = overall
+        self.bar_overall.configure(value=min(100.0, overall))
+        self.var_overall.set(f"{overall:.0f}%")
+
+        self.phase_vars["scan"].set(
+            f"扫描文件: {scan['done']}/{scan['total'] or '—'} ({scan_f*100:.0f}%)")
+        self.phase_vars["extract"].set(
+            f"提取内容: {ext['done']}/{ext['total'] or '—'} ({ext_f*100:.0f}%)")
+        ocr_txt = f"{ocr['done']}/{ocr['total']}" if ocr["total"] else "待处理/已禁用"
+        self.phase_vars["ocr"].set(f"图片OCR(后台): {ocr_txt}")
+
+        # 速度与剩余时间（按整体百分比增量）
+        now = time.time()
+        if self._last:
+            dt = now - self._last[1]
+            dpct = overall - self._last[0]
+            if dt > 0.5 and dpct > 0.01:
+                rate = dpct / dt                      # %/s
+                remain = max(0.0, 100 - overall) / rate
+                self.var_speed.set(f"速度: {rate*100:.1f}%/分钟   "
+                                   f"预计剩余: {_fmt_eta(remain)}")
+        self._last = (overall, now)
+
+        cur = pd.get("current", "")
+        self.var_current.set("当前: " + (cur[:90] if cur else "—"))
+
+        try:
+            st = app.idx.stats()
+            ocr_st = app.idx.ocr_stats()
+            self.var_stats.set(
+                f"文件总数 {st['total']} · 已提取 {st['extracted']} · "
+                f"已可搜 {st['with_text']} · 待提取 {st['pending']} · "
+                f"图片OCR 待处理 {ocr_st[0] or 0} 已完成 {(ocr_st[1] or 0) + (ocr_st[2] or 0)}")
+        except Exception:
+            pass
+
+        self.after(self.REFRESH_MS, self.refresh)
+
+
+def _fmt_eta(seconds):
+    seconds = int(seconds)
+    if seconds < 90:
+        return f"{seconds}秒"
+    m = seconds // 60
+    if m < 90:
+        return f"{m}分钟"
+    h = m // 60
+    return f"{h}小时{m % 60}分"
 
 
 def main():

@@ -94,6 +94,22 @@ def build_fts_match(parsed):
     return " ".join(parts), ignored
 
 
+# 文档类扩展名优先提取（用户最想搜的内容最先可搜）
+PRIORITY_EXTS = {".pdf", ".docx", ".doc", ".xlsx", ".xls", ".pptx", ".ppt",
+                 ".txt", ".md", ".csv", ".rtf", ".log", ".wps", ".et", ".dps"}
+
+
+def _extract_prio(row):
+    """提取优先级：文档/代码 0 -> 其他 1 -> 图片 2（pHash 批量大放最后）。"""
+    ext, grp = row[2].lower(), row[3]
+    if ext in PRIORITY_EXTS:
+        return 0
+    if grp == "image":
+        return 2
+    return 1
+
+
+
 class Index:
     def __init__(self, db_path):
         os.makedirs(os.path.dirname(db_path) or ".", exist_ok=True)
@@ -231,7 +247,7 @@ class Index:
     def extract_pending(self, progress=None, cancel=None, ocr_hook=None, limit=None):
         """处理 extracted=0 的文件：文本提取入 FTS，图片算 pHash。
 
-        progress(done, total, text)。普通格式 4 线程并行提取；
+        progress(done, total, text)。普通格式 6 线程并行提取（文档类优先）；
         .doc/.xls/.ppt 走 COM（非线程安全）单独顺序处理。
         返回处理数量。
         """
@@ -266,6 +282,7 @@ class Index:
         com_exts = {".doc", ".xls", ".ppt"}
         normal = [row for row in rows if row[2].lower() not in com_exts]
         com_rows = [row for row in rows if row[2].lower() in com_exts]
+        normal.sort(key=_extract_prio)      # 文档优先，图片靠后
 
         def worker(doc_id, path, ext, grp):
             """纯提取（无库操作），线程安全。"""
@@ -283,7 +300,7 @@ class Index:
             except Exception as e:
                 return {"text": None, "method": "", "note": f"异常: {e}"}
 
-        with ThreadPoolExecutor(max_workers=4) as pool:
+        with ThreadPoolExecutor(max_workers=6) as pool:
             futs = {pool.submit(worker, *row): row for row in normal}
             for fut in as_completed(futs):
                 if cancel and cancel():
