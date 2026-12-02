@@ -147,16 +147,21 @@ class Index:
                 "pending": pend or 0, "with_text": with_text}
 
     # ---------- 扫描（增量） ----------
-    def scan_dir(self, root, progress=None, cancel=None, total_hint=None):
+    def scan_dir(self, root, progress=None, cancel=None, total_hint=None, exclude=None):
         """扫描一个目录的增量差异。返回 {"added":n,"changed":n,"removed":n}。
 
         progress(done, total, text)：total 用 total_hint（预计数）校准。
+        支持盘符根（"D:\\"，注意尾部反斜杠必须归一化，否则 LIKE 前缀错位
+        会导致已有文件被当新增重复插入 -> UNIQUE 冲突）。
+        exclude: 排除目录前缀（其下文件全部跳过，如工具自身目录）。
         """
         root = os.path.abspath(root)
-        # 先转义 root 中的通配符与反斜杠，再接分隔符（已双写）+ 通配 %
-        esc_root = (root.replace("\\", "\\\\")
-                    .replace("%", "\\%").replace("_", "\\_"))
-        like = esc_root + "\\\\%"
+        # 去掉尾部分隔符得到"前缀"（"D:\" -> "D:"），分隔符由下方统一拼接
+        prefix = root.rstrip("\\/") or root
+        esc_prefix = (prefix.replace("\\", "\\\\")
+                      .replace("%", "\\%").replace("_", "\\_"))
+        like = esc_prefix + "\\\\%"     # 转义的分隔符 + 通配 %
+        exclude_low = (os.path.abspath(exclude).lower().rstrip("\\/") + "\\") if exclude else None
         cur = self.con.cursor()
         existing = {}
         for row in cur.execute(
@@ -170,6 +175,8 @@ class Index:
         for path, size, mtime in core.iter_files(root):
             if cancel and cancel():
                 break
+            if exclude_low and path.lower().startswith(exclude_low):
+                continue
             count += 1
             seen.add(path.lower())
             old = existing.pop(path.lower(), None)
@@ -188,7 +195,7 @@ class Index:
                 progress(count, total, f"扫描 {root}：已比较 {count} 个文件")
         if progress:
             progress(count, max(count, total_hint or 0), f"扫描 {root} 完成")
-        # 新增/变更入库
+        # 新增/变更入库（兜底：路径冲突时转 UPDATE，防御任何漏网重复）
         for path, name, ext, grp, size, mtime, old_id in new_rows:
             if old_id is not None:
                 fts_rid = cur.execute("SELECT fts_rowid FROM docs WHERE doc_id=?",
@@ -200,8 +207,15 @@ class Index:
                             "WHERE doc_id=?",
                             (path, name, ext, grp, size, mtime, old_id))
             else:
-                cur.execute("INSERT INTO docs(path,name,ext,grp,size,mtime) "
-                            "VALUES(?,?,?,?,?,?)", (path, name, ext, grp, size, mtime))
+                try:
+                    cur.execute("INSERT INTO docs(path,name,ext,grp,size,mtime) "
+                                "VALUES(?,?,?,?,?,?)", (path, name, ext, grp, size, mtime))
+                except sqlite3.IntegrityError:
+                    # 该路径已存在（理论不该发生）：按变更处理，重置提取状态
+                    cur.execute("UPDATE docs SET name=?,ext=?,grp=?,size=?,mtime=?,"
+                                "fts_rowid=NULL,text_chars=0,ocr=0,phash=NULL,clip=NULL,"
+                                "note=NULL,extracted=0 WHERE path=?",
+                                (name, ext, grp, size, mtime, path))
         # 已删除文件清库
         for _, (doc_id, path, *_r) in existing.items():
             fts_rid = cur.execute("SELECT fts_rowid FROM docs WHERE doc_id=?",
@@ -596,6 +610,13 @@ def selftest():
     assert r["removed"] == 1, r
     rows, _, _ = idx.search_content("验收 通过")
     assert not rows, rows
+
+    # 回归：带尾部反斜杠的根路径（盘符根 "D:\" 场景），两遍扫描不得 UNIQUE 冲突/重复
+    idx.scan_dir(d + "\\")
+    n_docs1 = idx.con.execute("SELECT COUNT(*) FROM docs").fetchone()[0]
+    idx.scan_dir(d + "\\")
+    n_docs2 = idx.con.execute("SELECT COUNT(*) FROM docs").fetchone()[0]
+    assert n_docs1 == n_docs2, (n_docs1, n_docs2)
 
     # 配置持久化
     idx.set_config("dirs", [{"path": d, "enabled": True}])

@@ -6,5 +6,5 @@
   "description": "小工具统一启动器 + GitHub Releases 自更新：扫描启动全部工具、检查更新、一键升级",
   "entry": "toolbox.py",
   "exe": "dist/工具箱.exe",
-  "last_build": "2026-12-02 11:18:46"
+  "last_build": "2026-12-02 11:42:59"
 }

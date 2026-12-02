@@ -401,7 +401,17 @@ class App:
         self.idx_busy = True
         try:
             dirs_cfg = [d for d in self.idx.get_config("dirs", []) if d.get("enabled")]
-            dirs = [d["path"] for d in dirs_cfg]
+            # 归一化 + 去重 + 剔除嵌套（自定义路径在已选磁盘内时跳过，避免重复扫描）
+            dirs = []
+            seen_roots = []
+            for d in dirs_cfg:
+                r = os.path.abspath(d["path"])
+                key = r.lower().rstrip("\\/") or r.lower()
+                if any(key.startswith(k + "\\") for k in seen_roots):
+                    continue
+                seen_roots = [k for k in seen_roots if not k.startswith(key + "\\")]
+                seen_roots.append(key)
+                dirs.append(r)
             if not dirs:
                 self.q.put(("idx_status", "没有启用的索引位置：点「管理索引位置」选择磁盘"))
                 self.q.put(("idx_prog", 0.0, "等待配置"))
@@ -418,6 +428,7 @@ class App:
                 return cb
 
             n_dirs = len(dirs)
+            own_dir = tool_base()          # 跳过工具自身（索引库/模型/程序文件）
             for i, d in enumerate(dirs):
                 if not self._wait_pause():
                     return
@@ -429,13 +440,16 @@ class App:
                 total_hint = counts.get(d.lower())
                 if not total_hint:
                     self.q.put(("idx_prog", b0, f"统计文件数: {d}"))
-                    total_hint = sum(1 for _ in core.iter_files(d))
+                    total_hint = sum(1 for p, _s, _m in core.iter_files(d)
+                                     if not p.lower().startswith(
+                                         own_dir.lower().rstrip("\\/") + "\\"))
                     counts[d.lower()] = total_hint
                     self.idx.set_config("dir_file_counts", counts)
                 r = self.idx.scan_dir(
                     d, total_hint=total_hint,
                     progress=phase_prog(b0, b1),
-                    cancel=lambda: not self._wait_pause())
+                    cancel=lambda: not self._wait_pause(),
+                    exclude=own_dir)
                 self.q.put(("idx_scan_done", d, r))
 
             # 内容提取（30% -> 70%）
