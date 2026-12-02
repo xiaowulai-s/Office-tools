@@ -1,0 +1,8 @@
+{
+  "name": "template_gui",
+  "display": "GUI 模板工具",
+  "version": "0.1.0",
+  "type": "gui",
+  "description": "模板：桌面 GUI 工具（复制目录后修改，勿直接在此开发）",
+  "entry": "gui.py"
+}

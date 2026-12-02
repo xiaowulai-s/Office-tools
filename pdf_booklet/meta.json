@@ -1,0 +1,13 @@
+{
+  "name": "pdf_booklet",
+  "display": "PDF小册子拼版工具",
+  "version": "2.0.0",
+  "type": "gui",
+  "description": "PDF 骑马钉小册子拼版 + 直连打印：三路预览（原文件/拼版结果/纸张正反面）、静默双面打印、手动双面、指定张重打",
+  "entry": "gui.py",
+  "exe": "dist/PDF小册子拼版工具.exe",
+  "pyinstaller_keep": [
+    "PIL"
+  ],
+  "last_build": "2026-12-02 10:24:22"
+}

@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>网页模板工具</title>
+<style>
+  body { font-family: "Microsoft YaHei UI", sans-serif; max-width: 640px; margin: 40px auto; padding: 0 16px; color: #222; }
+  h1 { font-size: 20px; border-bottom: 2px solid #4a7dbe; padding-bottom: 8px; }
+  .card { border: 1px solid #ddd; border-radius: 8px; padding: 16px; margin: 12px 0; }
+  button { padding: 6px 16px; cursor: pointer; }
+  output { display: block; margin-top: 10px; color: #4a7dbe; min-height: 1.4em; }
+</style>
+</head>
+<body>
+<h1>网页模板工具</h1>
+<p>这是 <code>template_web</code> 模板。复制目录后修改本文件即可，纯静态逻辑直接写在这里；
+需要读写文件或调后端时，在对话里让 WorkBuddy 按需升级为本地服务或云服务。</p>
+<div class="card">
+  <label>输入：<input id="inp" style="width:60%"></label>
+  <button onclick="document.getElementById('out').textContent =
+    '处理结果：' + (document.getElementById('inp').value || '（空）').toUpperCase()">处理</button>
+  <output id="out">（示例：把输入转大写——替换成你的逻辑）</output>
+</div>
+</body>
+</html>

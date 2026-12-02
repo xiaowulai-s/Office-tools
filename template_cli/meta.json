@@ -1,0 +1,8 @@
+{
+  "name": "template_cli",
+  "display": "CLI 模板工具",
+  "version": "0.1.0",
+  "type": "cli",
+  "description": "模板：命令行脚本工具（复制目录后修改，勿直接在此开发）",
+  "entry": "main.py"
+}

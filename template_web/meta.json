@@ -1,0 +1,8 @@
+{
+  "name": "template_web",
+  "display": "网页模板工具",
+  "version": "0.1.0",
+  "type": "web",
+  "description": "模板：浏览器网页工具（复制目录后修改 index.html，勿直接在此开发）",
+  "entry": "index.html"
+}
