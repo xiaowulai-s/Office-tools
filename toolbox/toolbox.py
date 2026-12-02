@@ -352,8 +352,9 @@ class UpdateDialog(tk.Toplevel):
 
         self.rows = []
         for i, it in enumerate(pend):
-            label = ("☑ " if it["kind"] == "toolbox" else "") + \
-                f"{it['display']}    {it['local']} -> {it['remote']}"
+            label = f"{it['display']}    {it['local']} -> {it['remote']}"
+            if it["kind"] == "toolbox":
+                label += "    [更新后重启生效]"
             cb = ttk.Checkbutton(listf, text=label, variable=self.checked[i])
             cb.grid(row=i, column=0, sticky="w", pady=2)
             self.rows.append((cb, it))

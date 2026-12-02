@@ -83,3 +83,22 @@ python build.py list                        # 查看全部工具与产物状态
 - 位置必须在 `tools\toolbox\`（它按"exe 上两级目录"找工具根目录）。
 - 启动时扫描所有 `tools\<工具名>\meta.json`，双击或点「启动」运行：
   gui → 启动 exe（没有则用本机 Python 跑 entry）；cli → 新控制台运行；web → 浏览器打开 index.html。
+- 自更新：`toolbox.py`（界面）+ `updater.py`（引擎，纯标准库）。
+  「检查更新」拉取 Release 的 manifest.json 与本地版本对比，勾选安装；
+  工具 exe 直接覆盖（运行中提示先关闭）；工具箱本体自我替换 =
+  运行中的 exe 改名 `.old` → 新 exe 放回原路径 → 重启，启动时自动清理 `.old`。
+
+## 发布与自更新（GitHub Releases）
+
+- 仓库：https://github.com/xiaowulai-s/Office-tools
+- 发布一条命令：`python build.py release v<版本> [--notes "..."] [--draft] [--dry-run]`
+  - 自动：build all（工具+工具箱）→ 收集产物 → 生成 manifest.json（版本+sha256）→ 创建 Release 上传
+  - **资产一律 ASCII 名**：`toolbox.exe` / `<工具id>.exe` / `manifest.json`（中文文件名进下载 URL 有编码坑，落地后由 manifest 映射回中文名）
+  - 上传凭据二选一：gh CLI（`gh auth login`）或环境变量 `GITHUB_TOKEN`（PAT，需 repo 读写权限）
+  - 仓库必须非空（至少一个 commit），空仓库会预检报错并给出推送指引
+- 全新机器裸装：只下载 `toolbox.exe` 放任意目录运行 → 「检查更新」自动补装全部工具（含 meta.json）
+- 网络：默认走系统代理（urllib 自动读环境变量/注册表代理，Clash 开系统代理即生效）；
+  直连失败可在工具箱「设置」里配镜像前缀（如 `https://ghproxy.net/`，前缀 + 完整原始 URL）
+- `toolbox\toolbox_settings.json` 是机器本地配置（repo / mirror_prefix / auto_check），已入 .gitignore 不入库
+- 版本约定：工具箱版本 = `toolbox\meta.json` 的 version（与内嵌 VERSION 常量保持一致）；
+  Release tag 建议 `v<工具箱版本>`；更新对比按 manifest 版本逐段比较，本地缺 exe 视为"未安装"可补装
