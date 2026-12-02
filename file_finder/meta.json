@@ -1,0 +1,13 @@
+{
+  "name": "file_finder",
+  "display": "万能文件搜索",
+  "version": "0.1.0",
+  "type": "gui",
+  "description": "离职交接文件检索：文件名秒搜、多格式内容全文搜（含中文）、图片OCR、以图搜图、语义搜索、预览、批量捞文件",
+  "entry": "gui.py",
+  "exe": "dist/万能文件搜索.exe",
+  "pyinstaller_keep": [
+    "PIL"
+  ],
+  "last_build": "2026-12-02 11:16:44"
+}

@@ -8,3 +8,6 @@ _release/
 __pycache__/
 toolbox_settings.json
 *.old
+file_finder/index/
+file_finder/models/
+file_finder/file_finder_settings.json
