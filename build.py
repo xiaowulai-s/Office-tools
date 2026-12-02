@@ -92,16 +92,8 @@ def cmd_new(tool, tool_type):
 
 def cmd_build(tool):
     if tool == "all":
-        names = []
-        for name in sorted(os.listdir(TOOLS_ROOT)):
-            if name.startswith(("template", "toolbox")):
-                continue
-            if os.path.isfile(meta_path(name)):
-                names.append(name)
-        # 工具箱放最后（它是启动器，更新频率低）
-        for name in names:
+        for name in iter_tool_names(include_box=True):
             cmd_build(name)
-        cmd_build("toolbox")
         return
     meta = load_meta(tool)
     tdir = os.path.join(TOOLS_ROOT, tool)
@@ -117,6 +109,8 @@ def cmd_build(tool):
     args = [sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean",
             "--onefile", "--name", exe_name]
     args += ["--windowed"] if meta["type"] == "gui" else []
+    # --paths 让 PyInstaller 收集 tools/_shared 共享库
+    args += ["--paths", TOOLS_ROOT]
     # meta.json 可用 "pyinstaller_keep": ["PIL"] 声明本工具要用到的、
     # 但在全局排除清单里的模块（如 PIL 并非 ML 重型包）
     keep = set(meta.get("pyinstaller_keep", []))
@@ -139,6 +133,87 @@ def cmd_build(tool):
     save_meta(tool, meta)
     size_mb = os.path.getsize(exe) / 1048576
     print(f"[OK] 产物: {exe}  ({size_mb:.1f} MB)  v{meta['version']}")
+
+
+def iter_tool_names(include_box=False):
+    names = []
+    for name in sorted(os.listdir(TOOLS_ROOT)):
+        if name.startswith(("template", "toolbox", "_shared", "_release")):
+            continue
+        if os.path.isfile(meta_path(name)):
+            names.append(name)
+    if include_box and os.path.isfile(meta_path("toolbox")):
+        names.append("toolbox")       # 工具箱放最后（启动器，更新频率低）
+    return names
+
+
+def cmd_dev(tool, extra=None):
+    """开发模式：直接用当前 Python 运行工具源码（不打包，秒级反馈）。"""
+    meta = load_meta(tool)
+    entry = os.path.join(TOOLS_ROOT, tool, meta["entry"])
+    if not os.path.isfile(entry):
+        sys.exit(f"[ERROR] 入口文件不存在: {entry}")
+    env = dict(os.environ)
+    env["PYTHONPATH"] = TOOLS_ROOT + os.pathsep + env.get("PYTHONPATH", "")
+    argv = extra or []
+    print(f"[DEV] {entry} {' '.join(argv)}")
+    r = subprocess.run([sys.executable, entry] + argv,
+                       cwd=os.path.join(TOOLS_ROOT, tool), env=env)
+    sys.exit(r.returncode)
+
+
+def cmd_check(tool):
+    """编译检查 + 运行 --selftest（约定：入口支持 --selftest，退出码 0 = PASS）。"""
+    names = iter_tool_names(include_box=True) if tool == "all" else [tool]
+    ok_all = True
+    for name in names:
+        meta = load_meta(name)
+        tdir = os.path.join(TOOLS_ROOT, name)
+        entry = os.path.join(tdir, meta["entry"])
+        if not os.path.isfile(entry):
+            print(f"[CHECK] {name}: 入口缺失 {entry}")
+            ok_all = False
+            continue
+        # 1) 全目录 py_compile
+        bad = []
+        for root, _dirs, files in os.walk(tdir):
+            if any(s in root for s in ("dist", "build", "__pycache__", "index", "models")):
+                continue
+            for f in files:
+                if f.endswith(".py"):
+                    p = os.path.join(root, f)
+                    r = subprocess.run([sys.executable, "-m", "py_compile", p],
+                                       capture_output=True)
+                    if r.returncode != 0:
+                        bad.append(p)
+        if bad:
+            print(f"[CHECK] {name}: 编译失败 {bad}")
+            ok_all = False
+            continue
+        # 2) 自测
+        r = subprocess.run([sys.executable, entry, "--selftest"], cwd=tdir,
+                           capture_output=True, text=True, timeout=180)
+        passed = r.returncode == 0 and "FAIL" not in (r.stdout + r.stderr)
+        print(f"[CHECK] {name}: {'PASS' if passed else 'FAIL'}"
+              + ("" if passed else f"\n{r.stdout[-500:]}\n{r.stderr[-500:]}"))
+        ok_all = ok_all and passed
+    if not ok_all:
+        sys.exit("[ERROR] check 未全部通过")
+
+
+def cmd_bump(tool, part):
+    """版本号管理：--major/--minor/--patch。"""
+    meta = load_meta(tool)
+    ver = [int(x) for x in meta["version"].split(".")]
+    while len(ver) < 3:
+        ver.append(0)
+    idx = {"major": 0, "minor": 1, "patch": 2}[part]
+    ver[idx] += 1
+    for i in range(idx + 1, 3):
+        ver[i] = 0
+    meta["version"] = ".".join(str(x) for x in ver)
+    save_meta(tool, meta)
+    print(f"[OK] {tool}: v{meta['version']}")
 
 
 def cmd_list():
@@ -217,11 +292,15 @@ def _gh_api(method, url, token, payload=None, raw=None, ctype=None, timeout=120)
     return body
 
 
-def cmd_release(tag, notes="", repo=DEFAULT_REPO, draft=False, dry=False):
-    """打包全部 -> 生成 manifest.json -> 创建 Release 并上传 assets。"""
+def cmd_release(tag, notes="", repo=DEFAULT_REPO, draft=False, dry=False,
+                no_commit=False):
+    """自动提交 -> 打包全部 -> 增量生成 manifest -> 创建 Release 并上传变化资产。"""
     if not tag.startswith("v"):
         tag = "v" + tag
     version = tag.lstrip("v")
+
+    # 0. 自动提交并推送源码（可用 --no-commit 跳过）
+    _git_auto_commit(tag, notes, no_commit)
 
     # 空仓库预检（GitHub 不允许空仓库创建 Release，打包要几分钟，先快速失败）
     token0 = _gh_token()
@@ -239,18 +318,32 @@ def cmd_release(tag, notes="", repo=DEFAULT_REPO, draft=False, dry=False):
         print(f"[WARN] 预检无法连接 GitHub（继续尝试）: {e}")
 
     # 1. 打包全部（含工具箱）
-    print("[RELEASE] step 1/4: build all")
+    print("[RELEASE] step 1/5: build all")
     cmd_build("all")
 
-    # 2. 收集产物（资产一律 ASCII 名，避免中文 URL 编码问题）
-    print("[RELEASE] step 2/4: collect assets + manifest")
+    # 2. 收集产物 + 与上一版比对（增量：只上传有变化的 exe）
+    print("[RELEASE] step 2/5: collect assets + incremental compare")
+    prev = _fetch_prev_release(repo, token0)      # {asset: {"sha256","url"}} or None
+
     out_dir = os.path.join(TOOLS_ROOT, "_release")
     if os.path.isdir(out_dir):
         shutil.rmtree(out_dir)
     os.makedirs(out_dir)
 
-    assets = []           # (本地产物, 资产名, sha256)
+    assets = []           # (本地产物, 资产名)
+    stats = {"upload": 0, "reuse": 0}
     manifest = {"toolbox": None, "tools": []}
+    new_url = lambda asset: f"https://github.com/{repo}/releases/download/{tag}/{asset}"
+
+    def add_asset(src, asset, sha):
+        """变化的资产进上传列表，URL 指向新 tag；未变化复用旧 tag 的 URL。"""
+        old = (prev or {}).get(asset)
+        assets.append((src, asset))
+        if old and old.get("sha256") == sha and old.get("url"):
+            stats["reuse"] += 1
+            return old["url"]
+        stats["upload"] += 1
+        return new_url(asset)
 
     tb_dir = os.path.join(TOOLS_ROOT, "toolbox")
     with open(os.path.join(tb_dir, "meta.json"), encoding="utf-8") as f:
@@ -258,37 +351,39 @@ def cmd_release(tag, notes="", repo=DEFAULT_REPO, draft=False, dry=False):
     tb_exe = os.path.join(tb_dir, tb_meta["exe"].replace("/", os.sep))
     if not os.path.isfile(tb_exe):
         sys.exit(f"[ERROR] 工具箱 exe 缺失: {tb_exe}")
+    tb_sha = _sha256(tb_exe)
     shutil.copy2(tb_exe, os.path.join(out_dir, "toolbox.exe"))
     manifest["toolbox"] = {"version": tb_meta["version"], "asset": "toolbox.exe",
-                           "sha256": _sha256(tb_exe)}
-    assets.append((tb_exe, "toolbox.exe"))
+                           "sha256": tb_sha, "url": new_url("toolbox.exe")}
+    tb_url = add_asset(tb_exe, "toolbox.exe", tb_sha)
+    manifest["toolbox"]["url"] = tb_url
 
-    for name in sorted(os.listdir(TOOLS_ROOT)):
-        tdir = os.path.join(TOOLS_ROOT, name)
-        if not os.path.isdir(tdir) or name.startswith(("template", "toolbox")):
-            continue
-        if not os.path.isfile(meta_path(name)):
-            continue
+    for name in iter_tool_names():
         meta = load_meta(name)
         if meta["type"] == "web":
             continue
-        exe = os.path.join(tdir, meta["exe"].replace("/", os.sep))
+        exe = os.path.join(TOOLS_ROOT, name, meta["exe"].replace("/", os.sep))
         if not os.path.isfile(exe):
             sys.exit(f"[ERROR] 工具 exe 缺失: {exe}")
         asset = f"{name}.exe"
+        sha = _sha256(exe)
         shutil.copy2(exe, os.path.join(out_dir, asset))
         manifest["tools"].append({
             "name": meta["name"], "display": meta["display"],
             "version": meta["version"], "type": meta["type"],
             "entry": meta["entry"], "exe": meta["exe"],
-            "asset": asset, "sha256": _sha256(exe),
+            "asset": asset, "sha256": sha, "url": new_url(asset),
         })
-        assets.append((exe, asset))
+        manifest["tools"][-1]["url"] = add_asset(exe, asset, sha)
 
     manifest_path = os.path.join(out_dir, "manifest.json")
     with open(manifest_path, "w", encoding="utf-8") as f:
         json.dump(manifest, f, ensure_ascii=False, indent=1)
     assets.append((manifest_path, "manifest.json"))
+
+    if prev:
+        print(f"[RELEASE] 增量: 需上传 {stats['upload']} 个资产，"
+              f"复用旧链接 {stats['reuse']} 个（未变化的工具无需重新下载）")
 
     # 版本一致性提醒
     if manifest["toolbox"]["version"] != version:
@@ -305,7 +400,7 @@ def cmd_release(tag, notes="", repo=DEFAULT_REPO, draft=False, dry=False):
         return
 
     # 3. 创建 Release（gh CLI 优先，其次 REST + token）
-    print("[RELEASE] step 3/4: create release")
+    print("[RELEASE] step 3/5: create release")
     token = _gh_token()
     if _gh_cli() and not token:
         cmd = ["gh", "release", "create", tag, "--repo", repo,
@@ -340,8 +435,8 @@ def cmd_release(tag, notes="", repo=DEFAULT_REPO, draft=False, dry=False):
     rel_id = body["id"]
     upload_url = body["uploads_url"] if "uploads_url" in body else GH_UPLOAD
 
-    # 4. 上传 assets
-    print("[RELEASE] step 4/4: upload assets")
+    # 4. 上传 assets（仅变化项）
+    print("[RELEASE] step 4/5: upload changed assets")
     for src, asset in assets:
         size_mb = os.path.getsize(src) / 1048576
         print(f"  上传 {asset} ({size_mb:.1f} MB) ...", flush=True)
@@ -350,6 +445,66 @@ def cmd_release(tag, notes="", repo=DEFAULT_REPO, draft=False, dry=False):
                     f"{upload_url}/repos/{repo}/releases/{rel_id}/assets?name={asset}",
                     token, raw=f.read(), timeout=600)
     _print_done(repo, tag)
+
+
+def _is_uploading(assets, name):
+    return any(a == name for _s, a in assets)
+
+
+def _fetch_prev_release(repo, token):
+    """拉取远端最新 Release 的 manifest，用于增量比对。返回 {asset: {sha256,url}} 或 None。"""
+    try:
+        rel = _gh_api("GET", f"{GH_API}/repos/{repo}/releases/latest", token, timeout=30)
+        mf_asset = next((a for a in rel.get("assets", [])
+                         if a["name"] == "manifest.json"), None)
+        if not mf_asset:
+            return None
+        raw = _gh_api("GET", mf_asset["browser_download_url"], token, timeout=30)
+        mf = json.loads(raw) if isinstance(raw, (bytes, str)) else raw
+        out = {}
+        for key in ("toolbox", "tools"):
+            items = mf.get(key) or []
+            if key == "toolbox":
+                items = [items] if items else []
+            for t in items:
+                if t.get("asset"):
+                    out[t["asset"]] = {"sha256": t.get("sha256", ""),
+                                       "url": t.get("url") or
+                                       f"https://github.com/{repo}/releases/download/{rel['tag_name']}/{t['asset']}"}
+        return out
+    except Exception as e:
+        print(f"[WARN] 无法获取上一版 manifest（将全量上传）: {e}")
+        return None
+
+
+def _git(args, cwd=TOOLS_ROOT):
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="Never")
+    return subprocess.run(["git"] + args, cwd=cwd, capture_output=True,
+                          text=True, timeout=120, env=env)
+
+
+def _git_auto_commit(tag, notes, no_commit):
+    """release 前自动提交并推送源码。"""
+    if no_commit:
+        return
+    r = _git(["rev-parse", "--is-inside-work-tree"])
+    if r.returncode != 0 or r.stdout.strip() != "true":
+        print("[GIT] 不在 git 仓库内，跳过自动提交")
+        return
+    dirty = _git(["status", "--porcelain", "."])
+    if not dirty.stdout.strip():
+        print("[GIT] 源码无变更，跳过提交")
+        return
+    _git(["add", "-A", "."])
+    msg = f"release {tag}: {(notes or '').strip()[:90] or '工具更新'}"
+    c = _git(["commit", "-m", msg])
+    if c.returncode != 0:
+        print(f"[WARN] 自动提交失败: {c.stderr[-200:]}")
+        return
+    branch = (_git(["rev-parse", "--abbrev-ref", "HEAD"]).stdout or "main").strip() or "main"
+    p = _git(["push", "origin", branch])
+    print(f"[GIT] 已提交并推送: {msg}" if p.returncode == 0
+          else f"[WARN] 推送失败（release 继续）: {p.stderr[-200:]}")
 
 
 def _print_done(repo, tag):
@@ -368,24 +523,45 @@ def main():
     p_build = sub.add_parser("build", help="打包工具")
     p_build.add_argument("tool", help="工具名 / all")
 
+    p_dev = sub.add_parser("dev", help="开发模式：直接运行工具源码（不打包）")
+    p_dev.add_argument("tool")
+    p_dev.add_argument("extra", nargs=argparse.REMAINDER, help="透传给工具的参数")
+
+    p_check = sub.add_parser("check", help="编译检查 + 运行 --selftest")
+    p_check.add_argument("tool", nargs="?", default="all", help="工具名 / all")
+
+    p_bump = sub.add_parser("bump", help="版本号管理")
+    p_bump.add_argument("tool")
+    p_bump.add_argument("--major", action="store_true")
+    p_bump.add_argument("--minor", action="store_true")
+    p_bump.add_argument("--patch", action="store_true")
+
     sub.add_parser("list", help="列出全部工具")
 
-    p_rel = sub.add_parser("release", help="打包全部并发布 GitHub Release")
+    p_rel = sub.add_parser("release", help="提交推送 + 打包 + 增量发布 GitHub Release")
     p_rel.add_argument("tag", help="Release 标签，如 v1.1.0")
     p_rel.add_argument("--repo", default=DEFAULT_REPO)
     p_rel.add_argument("--notes", default="")
     p_rel.add_argument("--draft", action="store_true", help="先建草稿不发布")
     p_rel.add_argument("--dry-run", action="store_true", help="只打包+生成 manifest，不上传")
+    p_rel.add_argument("--no-commit", action="store_true", help="跳过自动 git 提交推送")
 
     a = ap.parse_args()
     if a.cmd == "new":
         cmd_new(a.tool, a.type)
     elif a.cmd == "build":
         cmd_build(a.tool)
+    elif a.cmd == "dev":
+        cmd_dev(a.tool, a.extra)
+    elif a.cmd == "check":
+        cmd_check(a.tool)
+    elif a.cmd == "bump":
+        part = "major" if a.major else "minor" if a.minor else "patch"
+        cmd_bump(a.tool, part)
     elif a.cmd == "list":
         cmd_list()
     elif a.cmd == "release":
-        cmd_release(a.tag, a.notes, a.repo, a.draft, a.dry_run)
+        cmd_release(a.tag, a.notes, a.repo, a.draft, a.dry_run, a.no_commit)
 
 
 if __name__ == "__main__":

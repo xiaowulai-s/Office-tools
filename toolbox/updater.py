@@ -196,7 +196,7 @@ def pending_updates(latest, tools_root, toolbox_version):
             out.append({"kind": "toolbox", "name": "toolbox",
                         "display": "工具箱（本体）", "remote": tb["version"],
                         "local": toolbox_version,
-                        "url": latest["assets"].get(tb["asset"]),
+                        "url": tb.get("url") or latest["assets"].get(tb["asset"]),
                         "asset": tb["asset"], "sha256": tb.get("sha256", "")})
 
     for t in mf.get("tools", []):
@@ -209,7 +209,7 @@ def pending_updates(latest, tools_root, toolbox_version):
         if not installed or ver_gt(t.get("version", "0.0.0"), local):
             out.append({"kind": "tool", "name": t["name"], "display": t["display"],
                         "remote": t.get("version", "?"), "local": local if installed else "未安装",
-                        "url": latest["assets"].get(t["asset"]),
+                        "url": t.get("url") or latest["assets"].get(t["asset"]),
                         "asset": t["asset"], "sha256": t.get("sha256", ""),
                         "meta": {k: t[k] for k in ("name", "display", "version", "type",
                                                    "entry", "exe") if k in t}})

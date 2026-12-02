@@ -10,7 +10,14 @@ core.py — 文件枚举与类型系统（file_finder 核心库之一）
 """
 
 import os
-import datetime
+
+# 源码运行时把 tools 根目录加入 sys.path，使 _shared 可导入（打包时 PyInstaller 自动收集）
+if not getattr(__import__("sys"), "frozen", False):
+    _p = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if _p not in __import__("sys").path:
+        __import__("sys").path.insert(0, _p)
+
+from _shared.utils import human_size, human_time   # noqa: E402  (统一实现，见 _shared/utils)
 
 # 类型分组 -> 中文名（GUI 标签顺序用 GROUP_ORDER）
 GROUP_ORDER = ["doc", "sheet", "slide", "pdf", "image",
@@ -182,24 +189,7 @@ def group_of(ext):
     return EXT2GROUP.get(ext.lower(), "other")
 
 
-def human_size(n):
-    """字节数 -> '1.5MB' / '850B' / '2.3GB'。"""
-    try:
-        n = float(n)
-    except (TypeError, ValueError):
-        return "?"
-    for unit in ("B", "KB", "MB", "GB"):
-        if n < 1024:
-            return f"{n:.0f}{unit}" if unit == "B" else f"{n:.1f}{unit}"
-        n /= 1024.0
-    return f"{n:.1f}TB"
-
-
-def human_time(ts):
-    try:
-        return datetime.datetime.fromtimestamp(int(ts)).strftime("%Y-%m-%d %H:%M")
-    except (TypeError, ValueError, OSError, OverflowError):
-        return "?"
+# human_size / human_time 来自 _shared.utils（顶部已导入），此处不再重复实现
 
 
 def iter_files(root, follow_symlinks=False, skip_hidden=True):

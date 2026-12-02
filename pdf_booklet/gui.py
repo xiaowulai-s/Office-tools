@@ -24,6 +24,16 @@ import traceback
 from collections import OrderedDict
 
 import tkinter as tk
+
+# 源码运行时把 tools 根目录加入 sys.path（打包时 PyInstaller 自动收集 _shared）
+import os as _os
+import sys as _sys
+if not getattr(_sys, "frozen", False):
+    _p = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
+    if _p not in _sys.path:
+        _sys.path.insert(0, _p)
+
+from _shared.guikit import FONT as _GUI_FONT, FONT_SMALL as _GUI_FONT_SMALL
 from tkinter import ttk, filedialog, messagebox
 
 import pymupdf
@@ -34,8 +44,8 @@ import printer
 
 APP_TITLE = "PDF 骑马钉小册子拼版工具"
 
-FONT = ("Microsoft YaHei UI", 10)
-FONT_SMALL = ("Microsoft YaHei UI", 9)
+FONT = _GUI_FONT
+FONT_SMALL = _GUI_FONT_SMALL
 
 SETTINGS_FILE = "pdf_booklet_settings.json"
 IMG_CACHE_MAX = 16

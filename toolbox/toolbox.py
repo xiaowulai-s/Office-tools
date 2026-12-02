@@ -23,6 +23,16 @@ import subprocess
 import sys
 import threading
 import tkinter as tk
+
+# 源码运行时把 tools 根目录加入 sys.path（打包时 PyInstaller 自动收集 _shared）
+import os as _os
+import sys as _sys
+if not getattr(_sys, "frozen", False):
+    _p = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
+    if _p not in _sys.path:
+        _sys.path.insert(0, _p)
+
+from _shared.guikit import FONT, FONT_SMALL
 from tkinter import ttk, messagebox
 
 import updater
@@ -140,7 +150,7 @@ class Toolbox:
             style.theme_use("vista")
         except tk.TclError:
             pass
-        style.configure(".", font=("Microsoft YaHei UI", 10))
+        style.configure(".", font=FONT)
         style.configure("Treeview", rowheight=26)
 
         frm = ttk.Frame(root, padding=10)

@@ -8,9 +8,11 @@
 ```
 tools\
 ├── README.md            ← 本文件（体系约定，勿删）
-├── build.py             ← 一键打包流水线（new / build / list）
+├── build.py             ← 一键流水线（new / dev / check / build / bump / list / release）
+├── _shared\             ← 共享库（utils + guikit，工具 import，打包自动收集，勿删）
 ├── toolbox\
 │   ├── toolbox.py       ← 工具箱主程序源码
+│   ├── overrides.json   ← 工具信息自定义（名称/描述/图标/排序/隐藏，升级不丢）
 │   └── dist\工具箱.exe   ← 工具箱成品（桌面快捷方式指向它）
 ├── template_gui\        ← GUI 工具模板（复制后改名使用）
 ├── template_cli\        ← 命令行脚本模板
@@ -22,6 +24,15 @@ tools\
     ├── CHANGELOG.md     ← 版本记录（可选，分发前建议写）
     └── dist\<显示名>.exe ← 打包产物
 ```
+
+## 共享库 _shared
+
+- `_shared/utils.py`：human_size / human_time / load_json / save_json / open_path
+- `_shared/guikit.py`：FONT / FONT_SMALL / FONT_BOLD / setup_style / center_window
+- 工具接入：入口文件顶部加 sys.path 兜底（frozen 时不加，PyInstaller 经 --paths 自动收集），
+  然后 `from _shared import utils, guikit`。模板未内置，新工具按需接入。
+- 参考接入示例：file_finder/core.py、toolbox/toolbox.py、pdf_booklet/gui.py
+
 
 ## meta.json 字段约定
 
@@ -91,8 +102,10 @@ python build.py list                        # 查看全部工具与产物状态
 ## 发布与自更新（GitHub Releases）
 
 - 仓库：https://github.com/xiaowulai-s/Office-tools
-- 发布一条命令：`python build.py release v<版本> [--notes "..."] [--draft] [--dry-run]`
-  - 自动：build all（工具+工具箱）→ 收集产物 → 生成 manifest.json（版本+sha256）→ 创建 Release 上传
+- 发布一条命令：`python build.py release v<版本> [--notes "..."] [--draft] [--dry-run] [--no-commit]`
+  - 自动：git 提交推送源码（--no-commit 跳过）→ build all → 增量比对上一版
+    （sha256 相同的 exe 不重新上传，manifest 内嵌旧下载链接）→ 创建 Release 上传变化资产
+  - manifest.json 每个条目带 `url` 字段（指向该资产实际所在 Release），下载端优先使用
   - **资产一律 ASCII 名**：`toolbox.exe` / `<工具id>.exe` / `manifest.json`（中文文件名进下载 URL 有编码坑，落地后由 manifest 映射回中文名）
   - 上传凭据二选一：gh CLI（`gh auth login`）或环境变量 `GITHUB_TOKEN`（PAT，需 repo 读写权限）
   - 仓库必须非空（至少一个 commit），空仓库会预检报错并给出推送指引
@@ -100,5 +113,16 @@ python build.py list                        # 查看全部工具与产物状态
 - 网络：默认走系统代理（urllib 自动读环境变量/注册表代理，Clash 开系统代理即生效）；
   直连失败可在工具箱「设置」里配镜像前缀（如 `https://ghproxy.net/`，前缀 + 完整原始 URL）
 - `toolbox\toolbox_settings.json` 是机器本地配置（repo / mirror_prefix / auto_check），已入 .gitignore 不入库
-- 版本约定：工具箱版本 = `toolbox\meta.json` 的 version（与内嵌 VERSION 常量保持一致）；
-  Release tag 建议 `v<工具箱版本>`；更新对比按 manifest 版本逐段比较，本地缺 exe 视为"未安装"可补装
+- 版本约定：各工具独立 semver（`build.py bump <工具> --patch/--minor/--major` 管理）；
+  Release tag 为聚合标记，建议递增；更新对比按 manifest 版本逐段比较，本地缺 exe 视为"未安装"可补装
+
+## 日常开发命令速查
+
+```bash
+python build.py dev <工具名>            # 直接跑源码（秒级调试），可透传参数如 -- --selftest
+python build.py check                   # 编译检查 + 全部工具 --selftest（约定入口支持）
+python build.py bump <工具名> --patch    # 版本 +0.0.1（--minor / --major 同理）
+python build.py build <工具名|all>       # 打包
+python build.py release v0.0.x --notes "..."   # 提交推送 + 打包 + 增量发版（一条龙）
+python build.py list                    # 查看全部工具与产物状态
+```
