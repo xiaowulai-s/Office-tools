@@ -147,8 +147,11 @@ class Index:
                 "pending": pend or 0, "with_text": with_text}
 
     # ---------- 扫描（增量） ----------
-    def scan_dir(self, root, progress=None, cancel=None, batch=2000):
-        """扫描一个目录的增量差异。返回 {"added":n,"changed":n,"removed":n}。"""
+    def scan_dir(self, root, progress=None, cancel=None, total_hint=None):
+        """扫描一个目录的增量差异。返回 {"added":n,"changed":n,"removed":n}。
+
+        progress(done, total, text)：total 用 total_hint（预计数）校准。
+        """
         root = os.path.abspath(root)
         # 先转义 root 中的通配符与反斜杠，再接分隔符（已双写）+ 通配 %
         esc_root = (root.replace("\\", "\\\\")
@@ -163,9 +166,11 @@ class Index:
         added = changed = removed = 0
         new_rows = []
         seen = set()
+        count = 0
         for path, size, mtime in core.iter_files(root):
             if cancel and cancel():
                 break
+            count += 1
             seen.add(path.lower())
             old = existing.pop(path.lower(), None)
             if old and old[2] == size and old[3] == mtime:
@@ -178,8 +183,11 @@ class Index:
             else:
                 added += 1
                 new_rows.append((path, os.path.basename(path), ext, grp, size, mtime, None))
-            if progress and len(new_rows) % batch == 0:
-                progress(f"扫描中 {root} 新增 {added} 变更 {changed}")
+            if progress and count % 300 == 0:
+                total = max(count, total_hint or 0)
+                progress(count, total, f"扫描 {root}：已比较 {count} 个文件")
+        if progress:
+            progress(count, max(count, total_hint or 0), f"扫描 {root} 完成")
         # 新增/变更入库
         for path, name, ext, grp, size, mtime, old_id in new_rows:
             if old_id is not None:
@@ -220,6 +228,8 @@ class Index:
         for doc_id, path, ext, grp in rows:
             if cancel and cancel():
                 break
+            if progress and n % 5 == 0:
+                progress(n, len(rows), f"提取内容 {n}/{len(rows)}: {os.path.basename(path)}")
             if not os.path.isfile(path):
                 cur.execute("UPDATE docs SET extracted=1, note='文件不存在' WHERE doc_id=?",
                             (doc_id,))
@@ -256,9 +266,10 @@ class Index:
                         "phash=COALESCE(?, phash), note=? WHERE doc_id=?",
                         (extracted, fts_rid, chars, phash, note or None, doc_id))
             n += 1
-            if progress and n % 20 == 0:
+            if progress and n == len(rows):
+                progress(n, len(rows), "内容提取完成")
+            elif progress and n % 20 == 0:
                 self.con.commit()
-                progress(f"提取内容 {n}/{len(rows)}: {os.path.basename(path)}")
         self.con.commit()
         return n
 

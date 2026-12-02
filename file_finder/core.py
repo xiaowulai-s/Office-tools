@@ -49,7 +49,31 @@ TEXT_EXTRACTABLE = {".pdf", ".docx", ".xlsx", ".pptx", ".doc", ".xls", ".ppt",
 SKIP_DIRS = {"$recycle.bin", "system volume information", "windows",
              "program files", "program files (x86)", "programdata",
              "$windows.~ws", "$windows.~bt", "appdata", "node_modules",
-             "__pycache__", ".git", ".svn", "recovery"}
+             "__pycache__", ".git", ".svn", "recovery", "onedrivetemp"}
+
+# 跳过的系统文件名
+SKIP_FILES = {"pagefile.sys", "hiberfil.sys", "swapfile.sys"}
+
+
+def list_drives():
+    """枚举本机磁盘：[(盘符如'D:\\', 类型名), ...]。
+
+    类型：本地磁盘(固定盘) / 可移动磁盘 / 网络磁盘；光驱不列。
+    """
+    import ctypes
+    names = {3: "本地磁盘", 2: "可移动磁盘", 4: "网络磁盘"}
+    out = []
+    try:
+        bitmask = ctypes.windll.kernel32.GetLogicalDrives()
+        for i in range(26):
+            if bitmask & (1 << i):
+                letter = chr(65 + i) + ":\\"
+                t = ctypes.windll.kernel32.GetDriveTypeW(letter)
+                if t in names:
+                    out.append((letter, names[t]))
+    except Exception:
+        pass
+    return out
 
 # 内容提取文本上限（字符），超大文档截断，防止索引爆炸
 MAX_TEXT_CHARS = 512 * 1024
@@ -99,6 +123,8 @@ def iter_files(root, follow_symlinks=False, skip_hidden=True):
         for e in entries:
             name = e.name
             if skip_hidden and name.startswith((".$", "~$", ".")):
+                continue
+            if name.lower() in SKIP_FILES:
                 continue
             try:
                 if e.is_dir(follow_symlinks=follow_symlinks):

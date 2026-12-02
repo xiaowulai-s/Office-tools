@@ -110,11 +110,14 @@ class App:
         top.grid(row=0, column=0, columnspan=2, sticky="we", pady=(0, 6))
         self.dirs_var = tk.StringVar(value="索引目录：未设置")
         ttk.Label(top, textvariable=self.dirs_var, foreground="#555555").pack(side="left")
-        ttk.Button(top, text="管理索引目录", command=self.manage_dirs, width=13).pack(side="left", padx=(8, 0))
+        ttk.Button(top, text="管理索引位置", command=self.manage_dirs, width=13).pack(side="left", padx=(8, 0))
         ttk.Button(top, text="立即扫描", command=self.kick_scan, width=9).pack(side="left", padx=(6, 0))
         self.pause_btn = ttk.Button(top, text="暂停索引", command=self.toggle_pause, width=9)
         self.pause_btn.pack(side="left", padx=(6, 0))
-        ttk.Button(top, text="启用图片OCR", command=self.enable_ocr, width=12).pack(side="left", padx=(6, 0))
+        self.ocr_btn = ttk.Button(top,
+                                  text="停用图片OCR" if self.settings.get("ocr_enabled") else "启用图片OCR",
+                                  command=self.enable_ocr, width=12)
+        self.ocr_btn.pack(side="left", padx=(6, 0))
         ttk.Button(top, text="启用语义搜索", command=self.enable_clip, width=12).pack(side="left", padx=(6, 0))
 
         # ================= 搜索行 =================
@@ -252,7 +255,7 @@ class App:
         # ================= 状态栏 =================
         stf = ttk.Frame(frm)
         stf.grid(row=4, column=0, columnspan=2, sticky="we", pady=(6, 0))
-        self.status_var = tk.StringVar(value="先在「管理索引目录」里添加要搜索的位置")
+        self.status_var = tk.StringVar(value="点「管理索引位置」选择要索引的磁盘（默认全选本地磁盘）；OCR/语义模型首次使用自动下载")
         ttk.Label(stf, textvariable=self.status_var, foreground="#555555",
                   font=FONT_SMALL).pack(side="left")
         self.prog = ttk.Progressbar(stf, mode="determinate", length=180)
@@ -268,7 +271,8 @@ class App:
         self.root.geometry(f"{w}x{h}+{(sw - w) // 2}+{max(30, (sh - h) // 3)}")
 
     def _load_settings(self):
-        d = {"auto_scan_min": 10, "ocr_enabled": False, "export_dir": ""}
+        d = {"auto_scan_min": 10, "ocr_enabled": True, "export_dir": "",
+             "selected_drives": []}
         try:
             with open(settings_path(), encoding="utf-8") as f:
                 d.update(json.load(f))
@@ -287,77 +291,78 @@ class App:
     def refresh_dirs_label(self):
         dirs = self.idx.get_config("dirs", [])
         if not dirs:
-            self.dirs_var.set("索引目录：未设置（点击「管理索引目录」添加）")
+            self.dirs_var.set("索引位置：未设置（点击「管理索引位置」选择磁盘）")
         else:
             names = " ; ".join(d["path"] + ("" if d.get("enabled") else "（停用）")
                                for d in dirs)
-            self.dirs_var.set(f"索引目录[{len(dirs)}]: {names}")
+            self.dirs_var.set(f"索引位置[{len(dirs)}]: {names}")
 
     def manage_dirs(self):
+        """索引位置管理：本机磁盘多选（默认全选固定盘）+ 自定义路径（UNC/文件夹）。"""
         dlg = tk.Toplevel(self.root)
-        dlg.title("管理索引目录")
-        dlg.geometry("640x360")
+        dlg.title("管理索引位置")
+        dlg.geometry("640x420")
         dlg.transient(self.root)
         dlg.grab_set()
-        frm = ttk.Frame(dlg, padding=10)
+        frm = ttk.Frame(dlg, padding=12)
         frm.pack(fill="both", expand=True)
 
-        cols = ("path", "enabled")
-        tv = ttk.Treeview(frm, columns=cols, show="headings", height=8)
-        tv.heading("path", text="路径（盘符 / 目录 / UNC 均可）")
-        tv.heading("enabled", text="状态")
-        tv.column("path", width=430)
-        tv.column("enabled", width=90, anchor="center")
-        tv.pack(fill="both", expand=True)
+        # ---- 磁盘多选 ----
+        ttk.Label(frm, text="选择要索引的磁盘（默认全选本地磁盘）:").pack(anchor="w")
+        drive_frame = ttk.LabelFrame(frm, text="磁盘", padding=6)
+        drive_frame.pack(fill="x", pady=(4, 8))
+        drives = core.list_drives()
+        configured = {os.path.abspath(d["path"]).lower()
+                      for d in self.idx.get_config("dirs", []) if d.get("enabled")}
+        drive_vars = {}
+        for i, (letter, tname) in enumerate(drives):
+            v = tk.BooleanVar(value=(letter.lower() in configured
+                                     or (not configured and tname == "本地磁盘")))
+            cb = ttk.Checkbutton(drive_frame, text=f"{letter} {tname}", variable=v)
+            cb.grid(row=i // 3, column=i % 3, sticky="w", padx=6, pady=2)
+            drive_frame.columnconfigure(i % 3, weight=1)
+            drive_vars[letter] = (v, tname)
+
+        # ---- 自定义路径 ----
+        ttk.Label(frm, text="自定义路径（UNC 网络共享或特定文件夹，每行一个）:").pack(
+            anchor="w", pady=(8, 2))
+        custom_text = tk.Text(frm, height=4, font=("Consolas", 9))
+        custom_text.pack(fill="both", expand=True)
+        drive_letters = {letter.lower() for letter, _t in drives}
         for d in self.idx.get_config("dirs", []):
-            tv.insert("", "end", values=(d["path"],
-                                         "启用" if d.get("enabled") else "停用"))
+            p = d["path"]
+            if os.path.abspath(p).lower() not in drive_letters:
+                custom_text.insert("end", p + "\n")
 
-        row = ttk.Frame(frm)
-        row.pack(fill="x", pady=(8, 0))
-        new_var = tk.StringVar()
-        ttk.Entry(row, textvariable=new_var).pack(side="left", fill="x", expand=True)
+        hint = ttk.Label(frm, text="提示：Windows / Program Files / AppData 等系统目录自动跳过",
+                         foreground="#777777", font=FONT_SMALL)
+        hint.pack(anchor="w", pady=(4, 0))
 
-        def sync():
+        def collect():
             dirs = []
-            for iid in tv.get_children():
-                vals = tv.item(iid, "values")
-                dirs.append({"path": vals[0], "enabled": vals[1] == "启用"})
+            for letter, (v, _t) in drive_vars.items():
+                if v.get():
+                    dirs.append({"path": letter, "enabled": True})
+            for line in custom_text.get("1.0", "end").splitlines():
+                p = line.strip()
+                if p and os.path.exists(p):
+                    dirs.append({"path": p, "enabled": True})
+            return dirs
+
+        def save_and_scan():
+            dirs = collect()
+            if not dirs:
+                self._warn("请至少选择一个磁盘或填写一个有效路径")
+                return
             self.idx.set_config("dirs", dirs)
             self.refresh_dirs_label()
+            dlg.destroy()
             self.kick_scan()
 
-        def add():
-            p = new_var.get().strip()
-            if not p:
-                p = filedialog.askdirectory(title="选择要索引的目录") or ""
-            if not p or not os.path.exists(p):
-                self._warn("路径不存在")
-                return
-            tv.insert("", "end", values=(p, "启用"))
-            new_var.set("")
-            sync()
-
-        def toggle():
-            sel = tv.selection()
-            if sel:
-                vals = tv.item(sel[0], "values")
-                tv.item(sel[0], values=(vals[0],
-                                        "停用" if vals[1] == "启用" else "启用"))
-                sync()
-
-        def remove():
-            sel = tv.selection()
-            if sel:
-                tv.delete(sel[0])
-                sync()
-
-        ttk.Button(row, text="添加", command=add, width=7).pack(side="left", padx=(6, 0))
-        row2 = ttk.Frame(frm)
-        row2.pack(fill="x", pady=(6, 0))
-        ttk.Button(row2, text="移除选中", command=remove, width=10).pack(side="left")
-        ttk.Button(row2, text="启用/停用选中", command=toggle, width=14).pack(side="left", padx=(6, 0))
-        ttk.Button(row2, text="关闭", command=dlg.destroy, width=8).pack(side="right")
+        btns = ttk.Frame(frm)
+        btns.pack(fill="x", pady=(10, 0))
+        ttk.Button(btns, text="保存并开始扫描", command=save_and_scan, width=16).pack(side="left")
+        ttk.Button(btns, text="关闭", command=dlg.destroy, width=8).pack(side="right")
 
     # ================= 索引线程 =================
     def _start_index_thread(self):
@@ -398,20 +403,42 @@ class App:
             dirs_cfg = [d for d in self.idx.get_config("dirs", []) if d.get("enabled")]
             dirs = [d["path"] for d in dirs_cfg]
             if not dirs:
-                self.q.put(("idx_status", "没有启用的索引目录"))
+                self.q.put(("idx_status", "没有启用的索引位置：点「管理索引位置」选择磁盘"))
+                self.q.put(("idx_prog", 0.0, "等待配置"))
                 return
             stale = self.idx.purge_outside_roots(dirs)
             if stale:
                 self.q.put(("idx_status", f"清理已移除目录的残留索引 {stale} 条"))
-            for d in dirs:
+
+            def phase_prog(b0, b1):
+                """把子阶段 (done,total,text) 映射到整体 [b0,b1] 进度带。"""
+                def cb(done, total, text):
+                    frac = (done / total) if total else 0.0
+                    self.q.put(("idx_prog", b0 + (b1 - b0) * min(1.0, frac), text))
+                return cb
+
+            n_dirs = len(dirs)
+            for i, d in enumerate(dirs):
                 if not self._wait_pause():
                     return
+                b0 = 0.0 + 0.30 * i / n_dirs
+                b1 = 0.30 * (i + 1) / n_dirs
                 self.q.put(("idx_status", f"扫描变更: {d}"))
-                r = self.idx.scan_dir(d, progress=lambda s: self.q.put(("idx_status", s)),
-                                      cancel=lambda: not self._wait_pause())
+                # 预计文件数作进度分母（缓存于 meta，避免每次双遍历）
+                counts = self.idx.get_config("dir_file_counts", {})
+                total_hint = counts.get(d.lower())
+                if not total_hint:
+                    self.q.put(("idx_prog", b0, f"统计文件数: {d}"))
+                    total_hint = sum(1 for _ in core.iter_files(d))
+                    counts[d.lower()] = total_hint
+                    self.idx.set_config("dir_file_counts", counts)
+                r = self.idx.scan_dir(
+                    d, total_hint=total_hint,
+                    progress=phase_prog(b0, b1),
+                    cancel=lambda: not self._wait_pause())
                 self.q.put(("idx_scan_done", d, r))
 
-            # 内容提取
+            # 内容提取（30% -> 70%）
             while True:
                 if not self._wait_pause():
                     return
@@ -419,36 +446,41 @@ class App:
                 if not pend:
                     break
                 done = self.idx.extract_pending(
-                    progress=lambda s: self.q.put(("idx_status", s)),
+                    progress=phase_prog(0.30, 0.68),
                     cancel=lambda: not self._wait_pause())
                 if not done:
                     break
 
-            # OCR（启用时）
+            # OCR（默认启用；70% -> 88%）
             if self.settings.get("ocr_enabled"):
-                self._run_ocr()
+                self._run_ocr(phase_prog(0.70, 0.88))
 
-            # CLIP 向量（已启用且未编码的图片）
+            # CLIP 向量（已启用且未编码的图片，88% -> 97%）
             if vision.clip_ready():
-                self._run_clip_vectors()
+                self._run_clip_vectors(phase_prog(0.88, 0.97))
 
+            self.q.put(("idx_prog", 1.0, "索引就绪"))
             st = self.idx.stats()
             self.q.put(("idx_done", st))
         except Exception as e:
             self.q.put(("idx_status", f"索引异常: {e}"))
+            self.q.put(("idx_prog", 0.0, ""))
         finally:
             self.idx_busy = False
 
-    def _run_ocr(self):
+    def _run_ocr(self, prog=None):
         if not self._wait_pause():
             return
         try:
             if not vision.ocr_ready():
-                self.q.put(("idx_status", "正在安装 OCR 依赖（约 60MB，一次性）…"))
+                if prog:
+                    prog(0, 1, "安装 OCR 依赖（约 60MB，一次性）…")
                 vision.ensure_ocr(progress=lambda s: self.q.put(("idx_status", s)))
         except Exception as e:
             self.q.put(("idx_status", f"OCR 依赖安装失败: {e}"))
             return
+        total = self.idx.ocr_stats()[0] or 0
+        done = 0
         while True:
             if not self._wait_pause():
                 return
@@ -458,12 +490,16 @@ class App:
             for doc_id, path in batch:
                 if not self._wait_pause():
                     return
-                self.q.put(("idx_status", f"OCR 识别: {os.path.basename(path)}"))
+                done += 1
                 text, err = vision.ocr_file(path)
                 self.idx.add_ocr_text(doc_id, text or "")
-            self.q.put(("idx_status", f"OCR 本批完成（{len(batch)} 张）"))
+                if prog:
+                    prog(done, max(done, total),
+                         f"OCR 识别图片 {done}/{max(done, total)}: {os.path.basename(path)}")
+        if prog and total:
+            prog(done, done, f"OCR 完成（{done} 张）")
 
-    def _run_clip_vectors(self):
+    def _run_clip_vectors(self, prog=None):
         n_done = 0
         while True:
             if not self._wait_pause():
@@ -487,20 +523,21 @@ class App:
                         "UPDATE docs SET note=? WHERE doc_id=?",
                         (f"向量失败: {e}", doc_id))
                     self.idx.con.commit()
-            self.q.put(("idx_status", f"语义向量构建中… 已完成 {n_done} 张"))
+                if prog:
+                    prog(n_done, n_done + 1,
+                         f"语义向量构建中… 已完成 {n_done} 张")
 
     def enable_ocr(self):
         if self.settings.get("ocr_enabled"):
             self.settings["ocr_enabled"] = False
             self.save_settings()
+            self.ocr_btn.configure(text="启用图片OCR")
             self.status_var.set("图片 OCR 已停用")
-            return
-        if not self._ask("启用图片 OCR？\n\n首次将自动下载依赖约 60MB（清华镜像，之后离线可用）。\n"
-                         "此后索引时自动识别图片中的文字，可在「内容」里搜到。"):
             return
         self.settings["ocr_enabled"] = True
         self.save_settings()
-        self.status_var.set("图片 OCR 已启用，下轮索引生效")
+        self.ocr_btn.configure(text="停用图片OCR")
+        self.status_var.set("图片 OCR 已启用（下轮索引自动识别图片文字）")
         self.kick_scan()
 
     def enable_clip(self):
@@ -617,7 +654,8 @@ class App:
             self.root.after(0, lambda: self._show_results(gen, rows, note,
                                                           time.time() - t0, q))
         except Exception as e:
-            self.root.after(0, lambda: self._search_error(gen, str(e)))
+            msg = str(e)
+            self.root.after(0, lambda: self._search_error(gen, msg))
 
     def do_semantic_search(self):
         q = self.query_var.get().strip()
@@ -638,7 +676,8 @@ class App:
                 self.root.after(0, lambda: self._show_results(gen, rows, "",
                                                               0, q))
             except Exception as e:
-                self.root.after(0, lambda: self._search_error(gen, str(e)))
+                msg = str(e)
+                self.root.after(0, lambda: self._search_error(gen, msg))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -971,7 +1010,12 @@ class App:
             while True:
                 ev = self.q.get_nowait()
                 kind = ev[0]
-                if kind == "idx_status":
+                if kind == "idx_prog":
+                    frac, text = ev[1], ev[2]
+                    self.prog.configure(value=min(100.0, max(0.0, frac * 100)))
+                    if text:
+                        self.status_var.set(text)
+                elif kind == "idx_status":
                     self.status_var.set(ev[1])
                 elif kind == "idx_scan_done":
                     _, d, r = ev
@@ -1067,6 +1111,7 @@ def selftest():
     root = tk.Tk()
     app = App(root, db_path=os.path.join(d, "selftest.db"))
     app.silent = True
+    app.settings["ocr_enabled"] = False      # 自测不下载 OCR 依赖
     dirs = [{"path": d, "enabled": True}]
     app.idx.set_config("dirs", dirs)
     app.refresh_dirs_label()
