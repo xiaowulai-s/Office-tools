@@ -231,59 +231,74 @@ class Index:
     def extract_pending(self, progress=None, cancel=None, ocr_hook=None, limit=None):
         """处理 extracted=0 的文件：文本提取入 FTS，图片算 pHash。
 
-        ocr_hook(path, doc_id, image_pil) 由 vision 模块提供（可为 None）。
+        progress(done, total, text)。普通格式 4 线程并行提取；
+        .doc/.xls/.ppt 走 COM（非线程安全）单独顺序处理。
         返回处理数量。
         """
         cur = self.con.cursor()
         rows = cur.execute(
             "SELECT doc_id, path, ext, grp FROM docs WHERE extracted=0 "
             "ORDER BY doc_id" + (f" LIMIT {int(limit)}" if limit else "")).fetchall()
+        total = len(rows)
+        if not total:
+            return 0
         n = 0
-        for doc_id, path, ext, grp in rows:
-            if cancel and cancel():
-                break
-            if progress and n % 5 == 0:
-                progress(n, len(rows), f"提取内容 {n}/{len(rows)}: {os.path.basename(path)}")
-            if not os.path.isfile(path):
-                cur.execute("UPDATE docs SET extracted=1, note='文件不存在' WHERE doc_id=?",
-                            (doc_id,))
-                n += 1
-                continue
-            phash = None
-            text = None
-            note = ""
-            try:
-                if grp == "image":
-                    try:
-                        import vision
-                        phash = vision.phash_file(path)
-                        if ocr_hook:
-                            ocr_hook(path, doc_id)
-                    except Exception as e:
-                        note = f"图片处理: {e}"
-                    extracted = 1 if phash or not ocr_hook else 0
-                else:
-                    r = extract.extract_text(path)
-                    text, note = r["text"], r["note"]
-                    extracted = 1
-            except Exception as e:            # 提取器兜底
-                text, note, extracted = None, f"异常: {e}", 1
 
+        def finish_row(doc_id, r):
+            """把一个提取结果写入库（调用线程执行，SQLite 单写者）。"""
+            nonlocal n
+            text = r.get("text")
+            note = r.get("note") or ""
             fts_rid = None
             if text:
                 c = cur.execute("INSERT INTO fts(text) VALUES(?)", (text,))
                 fts_rid = c.lastrowid
-                chars = len(text)
-            else:
-                chars = 0
-            cur.execute("UPDATE docs SET extracted=?, fts_rowid=?, text_chars=?, "
+            cur.execute("UPDATE docs SET extracted=1, fts_rowid=?, text_chars=?, "
                         "phash=COALESCE(?, phash), note=? WHERE doc_id=?",
-                        (extracted, fts_rid, chars, phash, note or None, doc_id))
+                        (fts_rid, len(text) if text else 0,
+                         r.get("phash"), note or None, doc_id))
             n += 1
-            if progress and n == len(rows):
-                progress(n, len(rows), "内容提取完成")
-            elif progress and n % 20 == 0:
+            if progress and (n % 5 == 0 or n == total):
                 self.con.commit()
+                progress(n, total, f"提取内容 {n}/{total}")
+
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        com_exts = {".doc", ".xls", ".ppt"}
+        normal = [row for row in rows if row[2].lower() not in com_exts]
+        com_rows = [row for row in rows if row[2].lower() in com_exts]
+
+        def worker(doc_id, path, ext, grp):
+            """纯提取（无库操作），线程安全。"""
+            if not os.path.isfile(path):
+                return {"text": None, "method": "", "note": "文件不存在"}
+            if grp == "image":
+                try:
+                    import vision
+                    return {"text": None, "method": "", "note": "",
+                            "phash": vision.phash_file(path)}
+                except Exception as e:
+                    return {"text": None, "method": "", "note": f"图片处理: {e}"}
+            try:
+                return extract.extract_text(path)
+            except Exception as e:
+                return {"text": None, "method": "", "note": f"异常: {e}"}
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futs = {pool.submit(worker, *row): row for row in normal}
+            for fut in as_completed(futs):
+                if cancel and cancel():
+                    pool.shutdown(wait=False, cancel_futures=True)
+                    self.con.commit()
+                    return n
+                row = futs[fut]
+                finish_row(row[0], fut.result())
+
+        # COM 老格式：顺序处理（单个 Office 实例跨文件复用，非线程安全）
+        for doc_id, path, ext, grp in com_rows:
+            if cancel and cancel():
+                break
+            finish_row(doc_id, worker(doc_id, path, ext, grp))
+
         self.con.commit()
         return n
 
@@ -294,9 +309,9 @@ class Index:
         ).fetchone()
 
     def ocr_next_batch(self, limit=20):
-        """取一批待 OCR 图片 (doc_id, path)。"""
+        """取一批待 OCR 图片 (doc_id, path, size)。"""
         return self.con.execute(
-            "SELECT doc_id, path FROM docs WHERE grp='image' AND ocr=0 "
+            "SELECT doc_id, path, size FROM docs WHERE grp='image' AND ocr=0 "
             "ORDER BY doc_id LIMIT ?", (limit,)).fetchall()
 
     def add_ocr_text(self, doc_id, text):

@@ -247,6 +247,31 @@ class OfficeCom:
 
 _COM_EXTRACTORS = {".doc": "word", ".xls": "excel", ".ppt": "ppt"}
 
+# Office COM 全局单例：每种格式只启动一个 Office 实例并跨文件复用。
+# 之前每次 extract_text 都 DispatchEx 新开 Word/Excel/PPT 进程，
+# 数千个老格式文件 = 数千次进程启动，是扫描慢的主要元凶。
+_com_singleton = None
+_com_available = {}          # kind -> bool（一次探测，后续复用）
+
+
+def get_com():
+    global _com_singleton
+    if _com_singleton is None:
+        _com_singleton = OfficeCom()
+    return _com_singleton
+
+
+def close_com():
+    global _com_singleton
+    if _com_singleton is not None:
+        _com_singleton.close()
+        _com_singleton = None
+        _com_available.clear()
+
+
+# 提取文本大小上限：超大的文档/表格直接跳过（解析耗时且价值低）
+MAX_EXTRACT_FILE_MB = 30
+
 
 # ---------------- 统一入口 ----------------
 
@@ -256,6 +281,11 @@ def extract_text(path):
     text, method, note = None, "", ""
 
     try:
+        try:
+            if os.path.getsize(path) > MAX_EXTRACT_FILE_MB * 1024 * 1024:
+                return {"text": None, "method": "", "note": "文件过大，跳过内容提取"}
+        except OSError:
+            pass
         if ext == ".pdf":
             text, method = _pdf_text(path)
         elif ext in (".docx", ".xlsx", ".pptx"):
@@ -263,12 +293,15 @@ def extract_text(path):
         elif ext == ".rtf":
             text, method = _rtf_text(path)
         elif ext in _COM_EXTRACTORS:
-            with OfficeCom() as com:
-                if com.available(_COM_EXTRACTORS[ext]):
-                    text = com.extract(_COM_EXTRACTORS[ext], path)
-                    method = "com-" + _COM_EXTRACTORS[ext]
-                else:
-                    note = "本机未安装 Office，无法提取老格式内容"
+            com = get_com()
+            kind = _COM_EXTRACTORS[ext]
+            if kind not in _com_available:
+                _com_available[kind] = com.available(kind)
+            if _com_available[kind]:
+                text = com.extract(kind, path)
+                method = "com-" + kind
+            else:
+                note = "本机未安装 Office，无法提取老格式内容"
         elif ext in core.TEXT_EXTRACTABLE:      # txt/md/csv/log/代码
             raw_head = open(path, "rb").read(4096)
             if _looks_binary(raw_head):

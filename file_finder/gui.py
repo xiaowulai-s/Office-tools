@@ -32,6 +32,7 @@ import pymupdf
 from PIL import Image, ImageTk
 
 import core
+import extract
 import indexer
 import vision
 
@@ -108,17 +109,19 @@ class App:
         # ================= 顶栏：索引目录与状态 =================
         top = ttk.Frame(frm)
         top.grid(row=0, column=0, columnspan=2, sticky="we", pady=(0, 6))
-        self.dirs_var = tk.StringVar(value="索引目录：未设置")
-        ttk.Label(top, textvariable=self.dirs_var, foreground="#555555").pack(side="left")
-        ttk.Button(top, text="管理索引位置", command=self.manage_dirs, width=13).pack(side="left", padx=(8, 0))
-        ttk.Button(top, text="立即扫描", command=self.kick_scan, width=9).pack(side="left", padx=(6, 0))
-        self.pause_btn = ttk.Button(top, text="暂停索引", command=self.toggle_pause, width=9)
-        self.pause_btn.pack(side="left", padx=(6, 0))
+        self.dirs_var = tk.StringVar(value="索引位置：未设置")
+        ttk.Label(top, textvariable=self.dirs_var, foreground="#555555").pack(
+            side="left", fill="x", expand=True)
+        self.pause_btn = ttk.Button(top, text="暂停", command=self.toggle_pause, width=6)
+        self.pause_btn.pack(side="right", padx=(4, 0))
         self.ocr_btn = ttk.Button(top,
-                                  text="停用图片OCR" if self.settings.get("ocr_enabled") else "启用图片OCR",
-                                  command=self.enable_ocr, width=12)
-        self.ocr_btn.pack(side="left", padx=(6, 0))
-        ttk.Button(top, text="启用语义搜索", command=self.enable_clip, width=12).pack(side="left", padx=(6, 0))
+                                  text="OCR:开" if self.settings.get("ocr_enabled") else "OCR:关",
+                                  command=self.enable_ocr, width=7)
+        self.ocr_btn.pack(side="right", padx=(4, 0))
+        self.clip_btn = ttk.Button(top, text="语义搜索", command=self.enable_clip, width=8)
+        self.clip_btn.pack(side="right", padx=(4, 0))
+        ttk.Button(top, text="扫描", command=self.kick_scan, width=6).pack(side="right", padx=(4, 0))
+        ttk.Button(top, text="索引位置", command=self.manage_dirs, width=9).pack(side="right")
 
         # ================= 搜索行 =================
         sf = ttk.Frame(frm)
@@ -140,12 +143,12 @@ class App:
         # 样图按钮仅在相似图模式显示（on_mode_change 控制）
         self._similar_pick = None
 
-        # ================= 过滤行 =================
+        # ================= 过滤行（两行：类型一行，时间/大小/路径一行） =================
         ff = ttk.Frame(frm)
         ff.grid(row=2, column=0, columnspan=2, sticky="we", pady=(0, 6))
         self.type_vars = {}
         tf = ttk.Frame(ff)
-        tf.pack(side="left")
+        tf.pack(fill="x")
         self.all_type_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(tf, text="全部类型", variable=self.all_type_var,
                         command=self.on_all_type_toggle, style="Type.TCheckbutton").pack(side="left")
@@ -154,21 +157,23 @@ class App:
             self.type_vars[g] = v
             ttk.Checkbutton(tf, text=core.GROUP_NAMES[g], variable=v,
                             style="Type.TCheckbutton").pack(side="left")
-        ttk.Label(ff, text="时间:").pack(side="left", padx=(12, 2))
+        sf2 = ttk.Frame(ff)
+        sf2.pack(fill="x", pady=(2, 0))
+        ttk.Label(sf2, text="时间:").pack(side="left")
         self.time_var = tk.StringVar(value=TIME_PRESETS[0][0])
-        self.time_combo = ttk.Combobox(ff, textvariable=self.time_var, width=8,
+        self.time_combo = ttk.Combobox(sf2, textvariable=self.time_var, width=8,
                                        state="readonly",
                                        values=[t[0] for t in TIME_PRESETS])
         self.time_combo.pack(side="left")
-        ttk.Label(ff, text="大小:").pack(side="left", padx=(10, 2))
+        ttk.Label(sf2, text="大小:").pack(side="left", padx=(10, 2))
         self.size_var = tk.StringVar(value=SIZE_PRESETS[0][0])
-        self.size_combo = ttk.Combobox(ff, textvariable=self.size_var, width=9,
+        self.size_combo = ttk.Combobox(sf2, textvariable=self.size_var, width=9,
                                        state="readonly",
                                        values=[s[0] for s in SIZE_PRESETS])
         self.size_combo.pack(side="left")
-        ttk.Label(ff, text="路径:").pack(side="left", padx=(10, 2))
+        ttk.Label(sf2, text="路径:").pack(side="left", padx=(10, 2))
         self.path_var = tk.StringVar()
-        ttk.Entry(ff, textvariable=self.path_var, width=16).pack(side="left", fill="x", expand=True)
+        ttk.Entry(sf2, textvariable=self.path_var).pack(side="left", fill="x", expand=True)
 
         # ================= 主体：结果 + 预览 =================
         body = ttk.Frame(frm)
@@ -178,18 +183,22 @@ class App:
         body.columnconfigure(0, weight=1)
         body.rowconfigure(0, weight=1)
 
-        cols = ("pick", "name", "snip", "path", "size", "mtime")
+        cols = ("pick", "name", "type", "snip", "size", "mtime", "path")
         self.tree = ttk.Treeview(body, columns=cols, show="headings", selectmode="browse")
-        heads = (("pick", "✔", 30, "center"), ("name", "文件名", 190, "w"),
-                 ("snip", "命中片段", 380, "w"), ("path", "路径", 210, "w"),
-                 ("size", "大小", 60, "e"), ("mtime", "修改时间", 110, "w"))
+        heads = (("pick", "✔", 26, "center"), ("name", "文件名", 140, "w"),
+                 ("type", "类型", 40, "center"), ("snip", "命中片段", 160, "w"),
+                 ("size", "大小", 50, "e"), ("mtime", "修改时间", 95, "w"),
+                 ("path", "路径", 130, "w"))
         for cid, text, w, anchor in heads:
             self.tree.heading(cid, text=text)
-            self.tree.column(cid, width=w, anchor=anchor, stretch=(cid in ("name", "snip", "path")))
+            self.tree.column(cid, width=w, anchor=anchor,
+                             stretch=(cid in ("name", "snip")))
         self.tree.grid(row=0, column=0, sticky="nsew")
         sb = ttk.Scrollbar(body, orient="vertical", command=self.tree.yview)
         sb.grid(row=0, column=1, sticky="ns")
-        self.tree.configure(yscrollcommand=sb.set)
+        xsb = ttk.Scrollbar(body, orient="horizontal", command=self.tree.xview)
+        xsb.grid(row=1, column=0, sticky="we")
+        self.tree.configure(yscrollcommand=sb.set, xscrollcommand=xsb.set)
         self.tree.bind("<<TreeviewSelect>>", self.on_select_result)
         self.tree.bind("<Button-1>", self.on_tree_click)
         self.tree.bind("<Double-1>", lambda e: self.open_current())
@@ -201,10 +210,10 @@ class App:
 
         self.pv_title = tk.StringVar(value="（未选择文件）")
         ttk.Label(pv, textvariable=self.pv_title, font=("Microsoft YaHei UI", 10, "bold"),
-                  wraplength=360, justify="left").grid(row=0, column=0, sticky="w")
+                  wraplength=330, justify="left").grid(row=0, column=0, sticky="w")
         self.pv_attr = tk.StringVar(value="")
         ttk.Label(pv, textvariable=self.pv_attr, foreground="#666666",
-                  font=FONT_SMALL, wraplength=360, justify="left").grid(
+                  font=FONT_SMALL, wraplength=330, justify="left").grid(
             row=1, column=0, sticky="w", pady=(2, 4))
 
         self.pv_stack = ttk.Frame(pv)
@@ -220,7 +229,7 @@ class App:
         self.pv_canvas.grid(row=0, column=0, sticky="nsew")
         self.pv_canvas.bind("<Configure>", lambda e: self._debounce_preview())
         # 文本预览
-        self.pv_text = tk.Text(self.pv_stack, wrap="word", font=("Consolas", 9),
+        self.pv_text = tk.Text(self.pv_stack, wrap="word", width=44, font=("Consolas", 9),
                                state="disabled", background="#fbfbfb")
         self.pv_text.tag_configure("hit", background="#ffe27a", foreground="#c00000")
         self.pv_text.tag_configure("cur", background="#ff9d3c", foreground="#ffffff")
@@ -291,10 +300,12 @@ class App:
     def refresh_dirs_label(self):
         dirs = self.idx.get_config("dirs", [])
         if not dirs:
-            self.dirs_var.set("索引位置：未设置（点击「管理索引位置」选择磁盘）")
+            self.dirs_var.set("索引位置：未设置（点右上「索引位置」选择磁盘）")
         else:
             names = " ; ".join(d["path"] + ("" if d.get("enabled") else "（停用）")
                                for d in dirs)
+            if len(names) > 72:
+                names = names[:72] + "…"
             self.dirs_var.set(f"索引位置[{len(dirs)}]: {names}")
 
     def manage_dirs(self):
@@ -382,11 +393,11 @@ class App:
     def toggle_pause(self):
         if self.idx_pause.is_set():
             self.idx_pause.clear()
-            self.pause_btn.configure(text="暂停索引")
+            self.pause_btn.configure(text="暂停")
             self.status_var.set("索引已恢复")
         else:
             self.idx_pause.set()
-            self.pause_btn.configure(text="恢复索引")
+            self.pause_btn.configure(text="恢复")
             self.status_var.set("索引已暂停（搜索仍可用）")
 
     def _wait_pause(self):
@@ -501,10 +512,13 @@ class App:
             batch = self.idx.ocr_next_batch(10)
             if not batch:
                 break
-            for doc_id, path in batch:
+            for doc_id, path, size in batch:
                 if not self._wait_pause():
                     return
                 done += 1
+                if size < 20 * 1024:      # 小图（图标/缩略图）不值得 OCR
+                    self.idx.add_ocr_text(doc_id, "")
+                    continue
                 text, err = vision.ocr_file(path)
                 self.idx.add_ocr_text(doc_id, text or "")
                 if prog:
@@ -545,12 +559,12 @@ class App:
         if self.settings.get("ocr_enabled"):
             self.settings["ocr_enabled"] = False
             self.save_settings()
-            self.ocr_btn.configure(text="启用图片OCR")
-            self.status_var.set("图片 OCR 已停用")
+            self.ocr_btn.configure(text="OCR:开")
+            self.status_var.set("图片 OCR 已关")
             return
         self.settings["ocr_enabled"] = True
         self.save_settings()
-        self.ocr_btn.configure(text="停用图片OCR")
+        self.ocr_btn.configure(text="OCR:关")
         self.status_var.set("图片 OCR 已启用（下轮索引自动识别图片文字）")
         self.kick_scan()
 
@@ -677,7 +691,7 @@ class App:
             self._warn("请输入画面描述，如「有大桥的照片」")
             return
         if not vision.clip_ready():
-            self._warn("语义搜索尚未启用：请先点顶栏「启用语义搜索」下载模型")
+            self._warn("语义搜索尚未启用：请先点顶栏「语义搜索」下载模型")
             return
         groups = self._type_filter()
         f = {"grp": groups[0] if groups and len(groups) == 1 else None}
@@ -724,10 +738,12 @@ class App:
         self.tree.delete(*self.tree.get_children())
         for i, r in enumerate(rows):
             self.tree.insert("", "end", iid=str(r["doc_id"]),
-                             values=("", r["name"], (r.get("snip") or "")[:160],
-                                     os.path.dirname(r["path"]),
+                             values=("", r["name"],
+                                     core.GROUP_NAMES.get(r["grp"], r["grp"]),
+                                     (r.get("snip") or "")[:120],
                                      core.human_size(r["size"]),
-                                     core.human_time(r["mtime"])))
+                                     core.human_time(r["mtime"]),
+                                     os.path.dirname(r["path"])))
         msg = f"结果 {len(rows)} 个 · {elapsed:.2f}s"
         if note:
             msg += f" · {note}"
@@ -869,16 +885,35 @@ class App:
         self.pv_text.grid(row=0, column=0, sticky="nsew")
         self.pv_text.configure(state="normal")
         self.pv_text.delete("1.0", "end")
+        text = None
+        note = ""
         doc = self.idx.get_doc_text(row["doc_id"])
-        text = (doc or {}).get("text")
+        if doc:
+            text, _path, _name = doc["text"], doc["path"], doc["name"]
+        # 索引里还没有内容：按需即时提取一次（通常 <1 秒；老 Office 格式稍慢）
+        if not text and row["ext"] in core.TEXT_EXTRACTABLE:
+            if os.path.isfile(row["path"]):
+                self.status_var.set("正在提取该文件内容用于预览…")
+                self.root.update()
+                self.root.configure(cursor="watch")
+                try:
+                    r = extract.extract_text(row["path"])
+                    text, note = r["text"], r["note"] or ""
+                except Exception as e:
+                    text, note = None, f"提取失败: {e}"
+                self.root.configure(cursor="")
+                if text:
+                    self.status_var.set("预览内容提取完成")
+                elif note:
+                    self.status_var.set("预览: " + note)
         if text:
             if len(text) > PREVIEW_TEXT_MAX:
                 text = text[:PREVIEW_TEXT_MAX] + "\n\n…[预览截断]"
             self.pv_text.insert("1.0", text)
         else:
-            msg = (row.get("note") or
+            msg = (note or row.get("note") or
                    ("该类型不做内容提取，仅可按文件名/属性查看" if row["text_chars"] == 0
-                    else "无文本内容"))
+                    else "暂无文本内容"))
             self.pv_text.insert("1.0", f"[无法预览内容]\n{msg}\n\n可点击「打开文件」用系统程序查看。")
         self.pv_text.configure(state="disabled")
 
