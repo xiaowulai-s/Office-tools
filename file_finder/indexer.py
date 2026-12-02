@@ -172,7 +172,7 @@ class Index:
         new_rows = []
         seen = set()
         count = 0
-        for path, size, mtime in core.iter_files(root):
+        for path, size, mtime in core.iter_files_parallel(root, workers=8):
             if cancel and cancel():
                 break
             if exclude_low and path.lower().startswith(exclude_low):
@@ -303,28 +303,30 @@ class Index:
         return n
 
     # ---------- OCR 挂接（vision 模块调用） ----------
-    def ocr_stats(self):
-        return self.con.execute(
+    def ocr_stats(self, con=None):
+        c = con or self.con
+        return c.execute(
             "SELECT SUM(ocr=0), SUM(ocr=1), SUM(ocr=2) FROM docs WHERE grp='image'"
         ).fetchone()
 
-    def ocr_next_batch(self, limit=20):
+    def ocr_next_batch(self, limit=20, con=None):
         """取一批待 OCR 图片 (doc_id, path, size)。"""
-        return self.con.execute(
+        c = con or self.con
+        return c.execute(
             "SELECT doc_id, path, size FROM docs WHERE grp='image' AND ocr=0 "
             "ORDER BY doc_id LIMIT ?", (limit,)).fetchall()
 
-    def add_ocr_text(self, doc_id, text):
+    def add_ocr_text(self, doc_id, text, con=None):
         """写入某图片的 OCR 文本（建 FTS 行），text 为空/None 标记已完成无文字。"""
-        cur = self.con.cursor()
+        c = con or self.con
+        cur = c.cursor()
         if text:
-            c = cur.execute("INSERT INTO fts(text) VALUES(?)", (text,))
-            chars = len(text)
+            cc = cur.execute("INSERT INTO fts(text) VALUES(?)", (text,))
             cur.execute("UPDATE docs SET fts_rowid=?, text_chars=?, ocr=1 WHERE doc_id=?",
-                        (c.lastrowid, chars, doc_id))
+                        (cc.lastrowid, len(text), doc_id))
         else:
             cur.execute("UPDATE docs SET ocr=2 WHERE doc_id=?", (doc_id,))
-        self.con.commit()
+        c.commit()
 
     # ---------- 查询 ----------
     def _filters_where(self, groups=None, exts=None, tmin=None, tmax=None,

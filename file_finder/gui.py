@@ -88,6 +88,8 @@ class App:
         self.idx_stop = threading.Event()
         self.idx_busy = False
         self._auto_scan_id = None
+        self._ocr_busy = False
+        self._clip_worker_busy = False
 
         root.title(APP_TITLE)
         root.minsize(1000, 640)
@@ -280,7 +282,7 @@ class App:
         self.root.geometry(f"{w}x{h}+{(sw - w) // 2}+{max(30, (sh - h) // 3)}")
 
     def _load_settings(self):
-        d = {"auto_scan_min": 10, "ocr_enabled": True, "export_dir": "",
+        d = {"auto_scan_min": 30, "ocr_enabled": True, "export_dir": "",
              "selected_drives": []}
         try:
             with open(settings_path(), encoding="utf-8") as f:
@@ -443,17 +445,23 @@ class App:
             for i, d in enumerate(dirs):
                 if not self._wait_pause():
                     return
-                b0 = 0.0 + 0.30 * i / n_dirs
-                b1 = 0.30 * (i + 1) / n_dirs
+                b0 = 0.0 + 0.35 * i / n_dirs
+                b1 = 0.35 * (i + 1) / n_dirs
                 self.q.put(("idx_status", f"扫描变更: {d}"))
                 # 预计文件数作进度分母（缓存于 meta，避免每次双遍历）
                 counts = self.idx.get_config("dir_file_counts", {})
                 total_hint = counts.get(d.lower())
                 if not total_hint:
                     self.q.put(("idx_prog", b0, f"统计文件数: {d}"))
-                    total_hint = sum(1 for p, _s, _m in core.iter_files(d)
-                                     if not p.lower().startswith(
-                                         own_dir.lower().rstrip("\\/") + "\\"))
+                    cnt = {"n": 0}
+                    low = own_dir.lower().rstrip("\\/") + "\\"
+                    for p, _s, _m in core.iter_files_parallel(d, workers=8):
+                        if not p.lower().startswith(low):
+                            cnt["n"] += 1
+                        if cnt["n"] % 20000 == 0 and cnt["n"]:
+                            self.q.put(("idx_prog", b0,
+                                        f"统计文件数: {d} 已发现 {cnt['n']}"))
+                    total_hint = max(1, cnt["n"])
                     counts[d.lower()] = total_hint
                     self.idx.set_config("dir_file_counts", counts)
                 r = self.idx.scan_dir(
@@ -463,7 +471,7 @@ class App:
                     exclude=own_dir)
                 self.q.put(("idx_scan_done", d, r))
 
-            # 内容提取（30% -> 70%）
+            # 内容提取（35% -> 100%）；OCR/语义向量由独立后台线程处理
             while True:
                 if not self._wait_pause():
                     return
@@ -471,18 +479,10 @@ class App:
                 if not pend:
                     break
                 done = self.idx.extract_pending(
-                    progress=phase_prog(0.30, 0.68),
+                    progress=phase_prog(0.35, 1.0),
                     cancel=lambda: not self._wait_pause())
                 if not done:
                     break
-
-            # OCR（默认启用；70% -> 88%）
-            if self.settings.get("ocr_enabled"):
-                self._run_ocr(phase_prog(0.70, 0.88))
-
-            # CLIP 向量（已启用且未编码的图片，88% -> 97%）
-            if vision.clip_ready():
-                self._run_clip_vectors(phase_prog(0.88, 0.97))
 
             self.q.put(("idx_prog", 1.0, "索引就绪"))
             st = self.idx.stats()
@@ -492,68 +492,122 @@ class App:
             self.q.put(("idx_prog", 0.0, ""))
         finally:
             self.idx_busy = False
+        # 主流程结束后：OCR / 语义向量交给独立后台线程慢慢补
+        if self.settings.get("ocr_enabled"):
+            self._start_ocr_worker()
+        if vision.clip_ready():
+            self._start_clip_worker()
 
-    def _run_ocr(self, prog=None):
-        if not self._wait_pause():
+    # ================= OCR / 语义：独立后台线程（不阻塞主索引流程） =================
+    def _bg_db(self):
+        """后台线程专用数据库连接（WAL 多写者，busy_timeout 防冲突）。"""
+        import sqlite3
+        con = sqlite3.connect(index_db_path(), check_same_thread=False, timeout=20)
+        con.execute("PRAGMA busy_timeout=20000")
+        return con
+
+    def _start_ocr_worker(self):
+        if self._ocr_busy or self.idx_stop.is_set():
             return
+        self._ocr_busy = True
+        threading.Thread(target=self._ocr_worker, daemon=True).start()
+
+    def _ocr_worker(self):
+        con = None
+        done = 0
         try:
             if not vision.ocr_ready():
-                if prog:
-                    prog(0, 1, "安装 OCR 依赖（约 60MB，一次性）…")
-                vision.ensure_ocr(progress=lambda s: self.q.put(("idx_status", s)))
+                self.q.put(("ocr_status", "图片OCR: 安装依赖（约 60MB，一次性）…"))
+                vision.ensure_ocr(progress=lambda s: self.q.put(("ocr_status", s)))
+            con = self._bg_db()
+            total = (self.idx.ocr_stats(con=con)[0] or 0)
+            while not self.idx_stop.is_set():
+                if not self._wait_pause():
+                    return
+                batch = self.idx.ocr_next_batch(10, con=con)
+                if not batch:
+                    self.q.put(("ocr_status",
+                                f"图片OCR后台完成（累计 {done} 张）" if done else ""))
+                    return
+                for doc_id, path, size in batch:
+                    if self.idx_stop.is_set():
+                        return
+                    if not self._wait_pause():
+                        return
+                    done += 1
+                    if size < 20 * 1024:      # 小图（图标/缩略图）不值得 OCR
+                        self.idx.add_ocr_text(doc_id, "", con=con)
+                        continue
+                    text, _err = vision.ocr_file(path)
+                    self.idx.add_ocr_text(doc_id, text or "", con=con)
+                    self.q.put(("ocr_status",
+                                f"图片OCR后台识别 {done}/{max(done, total)}: "
+                                f"{os.path.basename(path)}"))
         except Exception as e:
-            self.q.put(("idx_status", f"OCR 依赖安装失败: {e}"))
-            return
-        total = self.idx.ocr_stats()[0] or 0
-        done = 0
-        while True:
-            if not self._wait_pause():
-                return
-            batch = self.idx.ocr_next_batch(10)
-            if not batch:
-                break
-            for doc_id, path, size in batch:
-                if not self._wait_pause():
-                    return
-                done += 1
-                if size < 20 * 1024:      # 小图（图标/缩略图）不值得 OCR
-                    self.idx.add_ocr_text(doc_id, "")
-                    continue
-                text, err = vision.ocr_file(path)
-                self.idx.add_ocr_text(doc_id, text or "")
-                if prog:
-                    prog(done, max(done, total),
-                         f"OCR 识别图片 {done}/{max(done, total)}: {os.path.basename(path)}")
-        if prog and total:
-            prog(done, done, f"OCR 完成（{done} 张）")
-
-    def _run_clip_vectors(self, prog=None):
-        n_done = 0
-        while True:
-            if not self._wait_pause():
-                return
-            rows = self.idx.con.execute(
-                "SELECT doc_id, path FROM docs WHERE grp='image' AND clip IS NULL "
-                "AND extracted=1 LIMIT 10").fetchall()
-            if not rows:
-                break
-            for doc_id, path in rows:
-                if not self._wait_pause():
-                    return
+            self.q.put(("ocr_status", f"图片OCR 异常: {e}"))
+        finally:
+            self._ocr_busy = False
+            if con:
                 try:
-                    vec = vision.clip_encode_image(path)
-                    self.idx.con.execute("UPDATE docs SET clip=? WHERE doc_id=?",
-                                         (vec, doc_id))
-                    n_done += 1
-                    self.idx.con.commit()
-                except Exception as e:
-                    self.idx.con.execute(
-                        "UPDATE docs SET note=? WHERE doc_id=?",
-                        (f"向量失败: {e}", doc_id))
-                    self.idx.con.commit()
-                if prog:
-                    prog(n_done, n_done + 1,
-                         f"语义向量构建中… 已完成 {n_done} 张")
+                    con.close()
+                except Exception:
+                    pass
+
+    def _start_clip_worker(self):
+        if self._clip_worker_busy or self.idx_stop.is_set():
+            return
+        con = self._bg_db()
+        try:
+            pending = con.execute(
+                "SELECT COUNT(*) FROM docs WHERE grp='image' AND clip IS NULL "
+                "AND extracted=1").fetchone()[0]
+        finally:
+            con.close()
+        if not pending:
+            return
+        self._clip_worker_busy = True
+        threading.Thread(target=self._clip_worker, daemon=True).start()
+
+    def _clip_worker(self):
+        con = None
+        n_done = 0
+        try:
+            con = self._bg_db()
+            while not self.idx_stop.is_set():
+                if not self._wait_pause():
+                    return
+                rows = con.execute(
+                    "SELECT doc_id, path FROM docs WHERE grp='image' AND clip IS NULL "
+                    "AND extracted=1 LIMIT 10").fetchall()
+                if not rows:
+                    self.q.put(("clip_status",
+                                f"语义向量后台构建完成（{n_done} 张）" if n_done else ""))
+                    return
+                for doc_id, path in rows:
+                    if self.idx_stop.is_set():
+                        return
+                    if not self._wait_pause():
+                        return
+                    try:
+                        vec = vision.clip_encode_image(path)
+                        con.execute("UPDATE docs SET clip=? WHERE doc_id=?", (vec, doc_id))
+                        n_done += 1
+                        con.commit()
+                        self.q.put(("clip_status",
+                                    f"语义向量后台构建中… 已完成 {n_done} 张"))
+                    except Exception as e:
+                        con.execute("UPDATE docs SET note=? WHERE doc_id=?",
+                                    (f"向量失败: {e}", doc_id))
+                        con.commit()
+        except Exception as e:
+            self.q.put(("clip_status", f"语义向量异常: {e}"))
+        finally:
+            self._clip_worker_busy = False
+            if con:
+                try:
+                    con.close()
+                except Exception:
+                    pass
 
     def enable_ocr(self):
         if self.settings.get("ocr_enabled"):
@@ -565,8 +619,8 @@ class App:
         self.settings["ocr_enabled"] = True
         self.save_settings()
         self.ocr_btn.configure(text="OCR:关")
-        self.status_var.set("图片 OCR 已启用（下轮索引自动识别图片文字）")
-        self.kick_scan()
+        self.status_var.set("图片 OCR 已启用（后台线程自动识别图片文字）")
+        self._start_ocr_worker()
 
     def enable_clip(self):
         if self._clip_enabling:
@@ -578,17 +632,16 @@ class App:
                 if not vision.clip_ready():
                     self.q.put(("idx_status", "启用语义搜索：开始下载（约 1.2GB）…"))
                     vision.ensure_clip(progress=lambda s: self.q.put(("idx_status", s)))
-                self.q.put(("idx_status", "语义搜索已就绪，开始为图片构建向量…"))
-                self._run_clip_vectors()
-                self.q.put(("idx_done", self.idx.stats()))
+                self.q.put(("idx_status", "语义搜索已就绪，后台开始为图片构建向量…"))
+                self._start_clip_worker()
             except Exception as e:
                 self.q.put(("idx_status", f"语义搜索启用失败: {e}"))
             finally:
                 self._clip_enabling = False
 
         if not self._ask("启用语义搜索？\n\n首次将自动下载 torch CPU + 中文 CLIP 模型约 1.2GB\n"
-                         "（国内镜像，之后离线可用）。启用后索引线程会为每张图片构建向量，\n"
-                         "数万图片需要数小时（后台进行，可暂停）。"):
+                         "（国内镜像，之后离线可用）。向量由后台线程构建，\n"
+                         "数万图片需要数小时（不阻塞搜索与索引）。"):
             self._clip_enabling = False
             return
         threading.Thread(target=worker, daemon=True).start()
@@ -1064,6 +1117,12 @@ class App:
                     self.prog.configure(value=min(100.0, max(0.0, frac * 100)))
                     if text:
                         self.status_var.set(text)
+                elif kind == "ocr_status":
+                    if not self.idx_busy and ev[1]:
+                        self.status_var.set(ev[1])
+                elif kind == "clip_status":
+                    if not self.idx_busy and ev[1]:
+                        self.status_var.set(ev[1])
                 elif kind == "idx_status":
                     self.status_var.set(ev[1])
                 elif kind == "idx_scan_done":

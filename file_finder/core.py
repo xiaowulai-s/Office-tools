@@ -49,7 +49,9 @@ TEXT_EXTRACTABLE = {".pdf", ".docx", ".xlsx", ".pptx", ".doc", ".xls", ".ppt",
 SKIP_DIRS = {"$recycle.bin", "system volume information", "windows",
              "program files", "program files (x86)", "programdata",
              "$windows.~ws", "$windows.~bt", "appdata", "node_modules",
-             "__pycache__", ".git", ".svn", "recovery", "onedrivetemp"}
+             "__pycache__", ".git", ".svn", "recovery", "onedrivetemp",
+             "windowsapps", "wpssystem", "venv", ".venv", "site-packages",
+             ".idea", ".vs", ".vscode", "driverstore"}
 
 # 跳过的系统文件名
 SKIP_FILES = {"pagefile.sys", "hiberfil.sys", "swapfile.sys"}
@@ -74,6 +76,102 @@ def list_drives():
     except Exception:
         pass
     return out
+
+
+def iter_files_parallel(root, workers=8):
+    """多线程并行版 iter_files：子目录动态派发给线程池。
+
+    整盘冷态遍历时（杀软/文件系统按目录开销），并行可获 2-4 倍提速。
+    产出顺序不确定，与 iter_files 单线程版等价（同集合）。
+    """
+    import queue
+    import threading
+
+    root = os.path.abspath(root)
+    subs, root_files = [], []
+    try:
+        with os.scandir(root) as it:
+            for e in it:
+                try:
+                    if e.name.startswith((".$", "~$", ".")):
+                        continue
+                    if e.name.lower() in SKIP_FILES:
+                        continue
+                    if e.is_dir(follow_symlinks=False):
+                        if e.name.lower() in SKIP_DIRS:
+                            continue
+                        subs.append(e.path)
+                    elif e.is_file(follow_symlinks=False):
+                        st = e.stat()
+                        root_files.append((e.path, st.st_size, int(st.st_mtime)))
+                except (OSError, PermissionError):
+                    continue
+    except (OSError, PermissionError):
+        return
+
+    # 小树：并行线程开销不划算，退化为单线程
+    if len(subs) < 3:
+        yield from root_files
+        for s in subs:
+            yield from iter_files(s)
+        return
+
+    yield from root_files
+    task_q = queue.Queue()
+    res_q = queue.Queue()
+    alive = [0]
+    lock = threading.Lock()
+
+    def worker():
+        while True:
+            try:
+                sub = task_q.get(timeout=0.15)
+            except queue.Empty:
+                if task_q.unfinished_tasks == 0:
+                    break
+                continue
+            try:
+                with os.scandir(sub) as it:
+                    for e in it:
+                        name = e.name
+                        if name.startswith((".$", "~$", ".")):
+                            continue
+                        if name.lower() in SKIP_FILES:
+                            continue
+                        try:
+                            if e.is_dir(follow_symlinks=False):
+                                if name.lower() in SKIP_DIRS:
+                                    continue
+                                task_q.put(e.path)
+                            elif e.is_file(follow_symlinks=False):
+                                st = e.stat()
+                                res_q.put((e.path, st.st_size, int(st.st_mtime)))
+                        except (OSError, PermissionError):
+                            continue
+            except (OSError, PermissionError):
+                pass
+            finally:
+                task_q.task_done()
+        with lock:
+            alive[0] -= 1
+
+    n_threads = min(workers, len(subs))
+    with lock:
+        alive[0] = n_threads
+    for _ in range(n_threads):
+        t = threading.Thread(target=worker, daemon=True)
+        t.start()
+    for s in subs:
+        task_q.put(s)
+
+    import queue as _q
+    while True:
+        try:
+            item = res_q.get(timeout=0.1)
+            yield item
+        except _q.Empty:
+            if alive[0] <= 0 and task_q.unfinished_tasks == 0 and res_q.empty():
+                break
 
 # 内容提取文本上限（字符），超大文档截断，防止索引爆炸
 MAX_TEXT_CHARS = 512 * 1024
