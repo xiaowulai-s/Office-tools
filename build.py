@@ -175,7 +175,22 @@ def _sha256(path):
 
 
 def _gh_token():
-    return os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    """上传凭据：环境变量优先；否则复用 git 凭据管理器里的 GitHub 授权
+    （push 过一次就有），全程禁止交互弹窗，取不到就返回 None。"""
+    t = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if t:
+        return t
+    try:
+        env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="Never")
+        r = subprocess.run(["git", "credential", "fill"],
+                           input="protocol=https\nhost=github.com\n\n",
+                           capture_output=True, text=True, timeout=15, env=env)
+        for line in (r.stdout or "").splitlines():
+            if line.startswith("password="):
+                return line[9:].strip()
+    except Exception:
+        pass
+    return None
 
 
 def _gh_cli():
