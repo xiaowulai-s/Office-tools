@@ -368,13 +368,12 @@ def cmd_release(tag, notes="", repo=DEFAULT_REPO, draft=False, dry=False,
     new_url = lambda asset: f"https://github.com/{repo}/releases/download/{tag}/{asset}"
 
     def add_asset(src, asset, sha, version):
-        """版本未变化的资产复用旧 tag 的 URL 与旧 sha（manifest 校验必须与
-        实际资产一致——本地重建的 exe 与远端资产字节不同）。"""
+        """版本未变化的资产复用旧 tag 的 URL 与旧 sha，且不进入上传列表。"""
         old = (prev or {}).get(asset)
-        assets.append((src, asset))
         if old and old.get("version") == version and old.get("url"):
             stats["reuse"] += 1
             return old["url"], old.get("sha256", sha)
+        assets.append((src, asset))
         stats["upload"] += 1
         return new_url(asset), sha
 
