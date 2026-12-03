@@ -272,9 +272,10 @@ def _gh_cli():
     return shutil.which("gh") or shutil.which("gh.exe")
 
 
-def _gh_api(method, url, token, payload=None, raw=None, ctype=None, timeout=120):
+def _gh_api(method, url, token, payload=None, raw=None, ctype=None, timeout=120,
+            accept="application/vnd.github+json"):
     headers = {"User-Agent": "tools-release-script",
-               "Accept": "application/vnd.github+json"}
+               "Accept": accept}
     if token:
         headers["Authorization"] = f"token {token}"
     data = None
@@ -477,14 +478,19 @@ def _is_uploading(assets, name):
 
 
 def _fetch_prev_release(repo, token):
-    """拉取远端最新 Release 的 manifest，用于增量比对。返回 {asset: {sha256,url}} 或 None。"""
+    """拉取远端最新 Release 的 manifest，用于增量比对。返回 {asset: {sha256,url}} 或 None。
+
+    资产内容走 api.github.com 的 assets 端点（octet-stream），避开
+    browser_download_url 的对象存储重定向（部分代理对其 502）。
+    """
     try:
         rel = _gh_api("GET", f"{GH_API}/repos/{repo}/releases/latest", token, timeout=30)
         mf_asset = next((a for a in rel.get("assets", [])
                          if a["name"] == "manifest.json"), None)
         if not mf_asset:
             return None
-        raw = _gh_api("GET", mf_asset["browser_download_url"], token, timeout=30)
+        raw = _gh_api("GET", mf_asset["url"], token, timeout=60,
+                      accept="application/octet-stream")
         mf = json.loads(raw) if isinstance(raw, (bytes, str)) else raw
         out = {}
         for key in ("toolbox", "tools"):
