@@ -366,15 +366,16 @@ def cmd_release(tag, notes="", repo=DEFAULT_REPO, draft=False, dry=False,
     manifest = {"toolbox": None, "tools": []}
     new_url = lambda asset: f"https://github.com/{repo}/releases/download/{tag}/{asset}"
 
-    def add_asset(src, asset, sha):
-        """变化的资产进上传列表，URL 指向新 tag；未变化复用旧 tag 的 URL。"""
+    def add_asset(src, asset, sha, version):
+        """版本未变化的资产复用旧 tag 的 URL 与旧 sha（manifest 校验必须与
+        实际资产一致——本地重建的 exe 与远端资产字节不同）。"""
         old = (prev or {}).get(asset)
         assets.append((src, asset))
-        if old and old.get("sha256") == sha and old.get("url"):
+        if old and old.get("version") == version and old.get("url"):
             stats["reuse"] += 1
-            return old["url"]
+            return old["url"], old.get("sha256", sha)
         stats["upload"] += 1
-        return new_url(asset)
+        return new_url(asset), sha
 
     tb_dir = os.path.join(TOOLS_ROOT, "toolbox")
     with open(os.path.join(tb_dir, "meta.json"), encoding="utf-8") as f:
@@ -384,10 +385,9 @@ def cmd_release(tag, notes="", repo=DEFAULT_REPO, draft=False, dry=False,
         sys.exit(f"[ERROR] 工具箱 exe 缺失: {tb_exe}")
     tb_sha = _sha256(tb_exe)
     shutil.copy2(tb_exe, os.path.join(out_dir, "toolbox.exe"))
+    tb_url, tb_mf_sha = add_asset(tb_exe, "toolbox.exe", tb_sha, tb_meta["version"])
     manifest["toolbox"] = {"version": tb_meta["version"], "asset": "toolbox.exe",
-                           "sha256": tb_sha, "url": new_url("toolbox.exe")}
-    tb_url = add_asset(tb_exe, "toolbox.exe", tb_sha)
-    manifest["toolbox"]["url"] = tb_url
+                           "sha256": tb_mf_sha, "url": tb_url}
 
     for name in iter_tool_names():
         meta = load_meta(name)
@@ -399,13 +399,13 @@ def cmd_release(tag, notes="", repo=DEFAULT_REPO, draft=False, dry=False,
         asset = f"{name}.exe"
         sha = _sha256(exe)
         shutil.copy2(exe, os.path.join(out_dir, asset))
+        url, mf_sha = add_asset(exe, asset, sha, meta["version"])
         manifest["tools"].append({
             "name": meta["name"], "display": meta["display"],
             "version": meta["version"], "type": meta["type"],
             "entry": meta["entry"], "exe": meta["exe"],
-            "asset": asset, "sha256": sha, "url": new_url(asset),
+            "asset": asset, "sha256": mf_sha, "url": url,
         })
-        manifest["tools"][-1]["url"] = add_asset(exe, asset, sha)
 
     manifest_path = os.path.join(out_dir, "manifest.json")
     with open(manifest_path, "w", encoding="utf-8") as f:
