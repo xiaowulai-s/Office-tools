@@ -247,11 +247,22 @@ class Index:
     def extract_pending(self, progress=None, cancel=None, ocr_hook=None, limit=None):
         """处理 extracted=0 的文件：文本提取入 FTS，图片算 pHash。
 
-        progress(done, total, text)。普通格式 6 线程并行提取（文档类优先）；
+        progress(done, total, text)。普通格式 10 线程并行提取（文档类优先）；
         .doc/.xls/.ppt 走 COM（非线程安全）单独顺序处理。
+        开头批量跳过：无内容类型（other/video/audio/cad/archive）与
+        超大代码/文本文件（code/text >2MB 的巨型日志不值得索引）。
         返回处理数量。
         """
         cur = self.con.cursor()
+        # 1) 无内容类型批量标记（不读文件，秒级）
+        cur.execute("UPDATE docs SET extracted=1, note='该类型不做内容提取' "
+                    "WHERE extracted=0 AND grp IN "
+                    "('other','video','audio','cad','archive')")
+        # 2) 超大代码/文本文件批量跳过
+        cur.execute("UPDATE docs SET extracted=1, note='超大文本/代码，跳过索引' "
+                    "WHERE extracted=0 AND grp IN ('code','doc') AND size > 2097152")
+        self.con.commit()
+
         rows = cur.execute(
             "SELECT doc_id, path, ext, grp FROM docs WHERE extracted=0 "
             "ORDER BY doc_id" + (f" LIMIT {int(limit)}" if limit else "")).fetchall()
@@ -274,7 +285,7 @@ class Index:
                         (fts_rid, len(text) if text else 0,
                          r.get("phash"), note or None, doc_id))
             n += 1
-            if progress and (n % 5 == 0 or n == total):
+            if progress and (n % 20 == 0 or n == total):
                 self.con.commit()
                 progress(n, total, f"提取内容 {n}/{total}")
 
@@ -300,7 +311,7 @@ class Index:
             except Exception as e:
                 return {"text": None, "method": "", "note": f"异常: {e}"}
 
-        with ThreadPoolExecutor(max_workers=6) as pool:
+        with ThreadPoolExecutor(max_workers=10) as pool:
             futs = {pool.submit(worker, *row): row for row in normal}
             for fut in as_completed(futs):
                 if cancel and cancel():

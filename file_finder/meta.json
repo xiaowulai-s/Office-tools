@@ -1,7 +1,7 @@
 {
   "name": "file_finder",
   "display": "万能文件搜索",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "type": "gui",
   "description": "离职交接文件检索：文件名秒搜、多格式内容全文搜、图片OCR（默认自动开启）、以图搜图、语义搜索、磁盘多选索引、进度条、预览、批量捞文件",
   "entry": "gui.py",
