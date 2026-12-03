@@ -317,13 +317,38 @@ def cmd_release(tag, notes="", repo=DEFAULT_REPO, draft=False, dry=False,
     except urllib.error.URLError as e:
         print(f"[WARN] 预检无法连接 GitHub（继续尝试）: {e}")
 
-    # 1. 打包全部（含工具箱）
-    print("[RELEASE] step 1/5: build all")
-    cmd_build("all")
+    # 1. 打包：仅版本号相对上一版有变化的工具（PyInstaller 产物字节不唯一，
+    #    增量必须在 build 层做——版本没变 = 没改 = 直接复用上一版资产）
+    print("[RELEASE] step 1/5: build (only changed tools)")
+    prev = _fetch_prev_release(repo, token0)      # {asset: {"version","sha256","url"}} or None
+    _prev_by_asset = {a: v for a, v in (prev or {}).items()}
+
+    def _need_build(tool, skip_box=False):
+        """工具版本相对上一版没变化且本地 exe 与远端 sha 一致 -> 无需重新打包。"""
+        asset = f"{tool}.exe"
+        old = _prev_by_asset.get(asset)
+        if not old:
+            return True
+        meta = load_meta(tool)
+        if meta.get("version") != old.get("version"):
+            return True
+        exe = os.path.join(TOOLS_ROOT, tool,
+                           meta.get("exe", "").replace("/", os.sep))
+        return not (exe and os.path.isfile(exe) and _sha256(exe) == old.get("sha256"))
+
+    for tool in (["toolbox"] if os.path.isfile(meta_path("toolbox")) else []):
+        if not _need_build(tool):
+            print(f"  [SKIP] toolbox v{load_meta('toolbox')['version']} 未变化，复用上一版资产")
+        else:
+            cmd_build(tool)
+    for name in iter_tool_names():
+        if not _need_build(name):
+            print(f"  [SKIP] {name} v{load_meta(name)['version']} 未变化，复用上一版资产")
+        else:
+            cmd_build(name)
 
     # 2. 收集产物 + 与上一版比对（增量：只上传有变化的 exe）
     print("[RELEASE] step 2/5: collect assets + incremental compare")
-    prev = _fetch_prev_release(repo, token0)      # {asset: {"sha256","url"}} or None
 
     out_dir = os.path.join(TOOLS_ROOT, "_release")
     if os.path.isdir(out_dir):
@@ -469,6 +494,7 @@ def _fetch_prev_release(repo, token):
             for t in items:
                 if t.get("asset"):
                     out[t["asset"]] = {"sha256": t.get("sha256", ""),
+                                       "version": t.get("version", ""),
                                        "url": t.get("url") or
                                        f"https://github.com/{repo}/releases/download/{rel['tag_name']}/{t['asset']}"}
         return out
