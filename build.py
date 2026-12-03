@@ -325,7 +325,12 @@ def cmd_release(tag, notes="", repo=DEFAULT_REPO, draft=False, dry=False,
     _prev_by_asset = {a: v for a, v in (prev or {}).items()}
 
     def _need_build(tool, skip_box=False):
-        """工具版本相对上一版没变化且本地 exe 与远端 sha 一致 -> 无需重新打包。"""
+        """版本号与上一版一致且本地 exe 存在 -> 无需重新打包。
+
+        注意不能用 sha 比对：PyInstaller 产物字节不唯一，任何一次本地
+        重建都会让 sha 对不上远端，导致永远全量。版本号是开发者声明
+        "是否变化"的唯一事实来源（改代码必须 bump）。
+        """
         asset = f"{tool}.exe"
         old = _prev_by_asset.get(asset)
         if not old:
@@ -335,7 +340,7 @@ def cmd_release(tag, notes="", repo=DEFAULT_REPO, draft=False, dry=False,
             return True
         exe = os.path.join(TOOLS_ROOT, tool,
                            meta.get("exe", "").replace("/", os.sep))
-        return not (exe and os.path.isfile(exe) and _sha256(exe) == old.get("sha256"))
+        return not (exe and os.path.isfile(exe))
 
     for tool in (["toolbox"] if os.path.isfile(meta_path("toolbox")) else []):
         if not _need_build(tool):
