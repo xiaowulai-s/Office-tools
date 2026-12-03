@@ -287,7 +287,7 @@ class App:
 
     def _load_settings(self):
         d = {"auto_scan_min": 30, "ocr_enabled": True, "export_dir": "",
-             "selected_drives": []}
+             "selected_drives": [], "extract_code": False}
         try:
             with open(settings_path(), encoding="utf-8") as f:
                 d.update(json.load(f))
@@ -351,6 +351,11 @@ class App:
             if os.path.abspath(p).lower() not in drive_letters:
                 custom_text.insert("end", p + "\n")
 
+        self._code_var = tk.BooleanVar(value=bool(self.settings.get("extract_code", False)))
+        ttk.Checkbutton(
+            frm, variable=self._code_var,
+            text="索引代码/文本类文件内容（.log/.json/.tmp 等，默认关：数量大时显著拖慢首次索引）"
+        ).pack(anchor="w", pady=(4, 0))
         hint = ttk.Label(frm, text="提示：Windows / Program Files / AppData 等系统目录自动跳过",
                          foreground="#777777", font=FONT_SMALL)
         hint.pack(anchor="w", pady=(4, 0))
@@ -371,6 +376,8 @@ class App:
             if not dirs:
                 self._warn("请至少选择一个磁盘或填写一个有效路径")
                 return
+            self.settings["extract_code"] = bool(self._code_var.get())
+            self.save_settings()
             self.idx.set_config("dirs", dirs)
             self.refresh_dirs_label()
             dlg.destroy()
@@ -494,7 +501,8 @@ class App:
                     break
                 done = self.idx.extract_pending(
                     progress=phase_prog(0.35, 1.0, "extract"),
-                    cancel=lambda: not self._wait_pause())
+                    cancel=lambda: not self._wait_pause(),
+                    extract_code=self.settings.get("extract_code", False))
                 if not done:
                     break
 

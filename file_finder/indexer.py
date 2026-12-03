@@ -244,21 +244,24 @@ class Index:
         return {"added": added, "changed": changed, "removed": removed}
 
     # ---------- 内容提取队列 ----------
-    def extract_pending(self, progress=None, cancel=None, ocr_hook=None, limit=None):
+    def extract_pending(self, progress=None, cancel=None, ocr_hook=None, limit=None,
+                        extract_code=False):
         """处理 extracted=0 的文件：文本提取入 FTS，图片算 pHash。
 
         progress(done, total, text)。普通格式 10 线程并行提取（文档类优先）；
         .doc/.xls/.ppt 走 COM（非线程安全）单独顺序处理。
-        开头批量跳过：无内容类型（other/video/audio/cad/archive）与
-        超大代码/文本文件（code/text >2MB 的巨型日志不值得索引）。
+        开头批量跳过：无内容类型（other/video/audio/cad/archive），
+        extract_code=False（默认）时代码/文本类也只搜文件名不读内容，
+        无论何种设置超大文本/代码（>2MB）一律跳过。
         返回处理数量。
         """
         cur = self.con.cursor()
-        # 1) 无内容类型批量标记（不读文件，秒级）
-        cur.execute("UPDATE docs SET extracted=1, note='该类型不做内容提取' "
-                    "WHERE extracted=0 AND grp IN "
-                    "('other','video','audio','cad','archive')")
-        # 2) 超大代码/文本文件批量跳过
+        skip_grps = "('other','video','audio','cad','archive'"
+        if not extract_code:
+            skip_grps += ",'code'"
+        skip_grps += ")"
+        cur.execute(f"UPDATE docs SET extracted=1, note='该类型不做内容提取' "
+                    f"WHERE extracted=0 AND grp IN {skip_grps}")
         cur.execute("UPDATE docs SET extracted=1, note='超大文本/代码，跳过索引' "
                     "WHERE extracted=0 AND grp IN ('code','doc') AND size > 2097152")
         self.con.commit()
