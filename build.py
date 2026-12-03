@@ -300,8 +300,9 @@ def cmd_release(tag, notes="", repo=DEFAULT_REPO, draft=False, dry=False,
         tag = "v" + tag
     version = tag.lstrip("v")
 
-    # 0. 自动提交并推送源码（可用 --no-commit 跳过）
-    _git_auto_commit(tag, notes, no_commit)
+    # 0. 自动提交并推送源码（--no-commit 跳过；--dry-run 不做任何 git 动作）
+    if not dry:
+        _git_auto_commit(tag, notes, no_commit)
 
     # 空仓库预检（GitHub 不允许空仓库创建 Release，打包要几分钟，先快速失败）
     token0 = _gh_token()
